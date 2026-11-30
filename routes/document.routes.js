@@ -1,22 +1,28 @@
 const express = require('express');
 const { upload } = require('../middleware/upload');
 const {
-  list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit,
+  list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit, workflowAction,
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
+  createUploadSession, uploadStatus, removeDocument,
 } = require('../controllers/document.controller');
+const { requireRole } = require('../middleware/auth');
 
 const router = express.Router();
 
 router.get('/markups', listMarkups);
 router.get('/history', listHistory);
 router.get('/documents', list);
+router.post('/documents/uploads', createUploadSession);
+router.post('/documents/uploads/status', uploadStatus);
 router.post('/documents', upload.single('file'), createDocument);
 router.get('/documents/:id/file', proxyFile);
+router.delete('/documents/:id', requireRole('Admin'), removeDocument);
 router.post('/documents/:id/comments', addComment);
 router.post('/documents/:id/replies', addReply);
 router.post('/documents/:id/thread/:seqIndex/toggle', toggleThread);
 router.post('/documents/:id/review', review);
-router.post('/documents/:id/resubmit', resubmit);
+router.post('/documents/:id/resubmit', upload.single('file'), resubmit);
+router.post('/documents/:id/workflow', workflowAction);
 router.post('/documents/:id/mode', setMode);
 router.post('/documents/:id/member-review', addMemberReview);
 router.put('/documents/:id/markups', saveMarkups);

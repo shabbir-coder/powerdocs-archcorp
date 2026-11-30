@@ -1,4 +1,6 @@
 const path = require('path');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const { getPool } = require('../config/db');
 const documentModel = require('../models/document.model');
@@ -9,6 +11,7 @@ const lookupModel = require('../models/lookup.model');
 const memberReviewModel = require('../models/memberReview.model');
 const markupModel = require('../models/markup.model');
 const notificationService = require('../services/notification.service');
+const workflowService = require('../services/workflow.service');
 const chatModel = require('../models/chat.model');
 const { broadcastMessage } = require('../realtime/chat.socket');
 const emailLogModel = require('../models/emailLog.model');
@@ -17,7 +20,9 @@ const firmModel = require('../models/firm.model');
 const { genId } = require('../utils/id');
 const { withPagination } = require('../utils/listQuery');
 const { buildPlaceholderPdf } = require('../db/pdfPlaceholder');
-const { uploadBuffer } = require('../config/firebase');
+const {
+  bucket, uploadBuffer, deleteFile, createUploadSession, uploadSessionOffset, describeStoredFile,
+} = require('../config/firebase');
 const { getPerson } = require('../utils/person');
 const { sendMail } = require('../config/mailer');
 const { FORM_CODE, ADISC, stageOf, stageCodeFor, buildDocNo } = require('../utils/docNumbering');
@@ -27,7 +32,8 @@ function normalizeRole(role) {
 }
 
 function sizeLabel(bytes) {
-  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+  const mb = bytes / (1024 * 1024);
+  return mb >= 1024 ? (mb / 1024).toFixed(2) + ' GB' : mb.toFixed(1) + ' MB';
 }
 
 // Uploads straight to Firebase Storage — no local disk I/O — and returns the
@@ -44,6 +50,65 @@ async function storeUploadedFile(docId, kind, version, file) {
   const destination = `documents/${docId}/${kind}_v${version}_${crypto.randomUUID()}${ext}`;
   const url = await uploadBuffer(file.buffer, destination, file.mimetype || 'application/pdf');
   return { url, size: sizeLabel(file.size) };
+}
+
+// ---- direct-to-storage uploads (web, up to 1 GB) ----
+// The browser uploads straight to Firebase Storage through a resumable session
+// this API opens, then passes the resulting `storagePath` to POST /documents.
+// The multipart `file` field (50 MB, held in memory) stays for older clients.
+const MAX_UPLOAD_BYTES = 1024 * 1024 * 1024;
+const UPLOAD_PREFIX = 'documents/uploads/';
+
+function safeFileName(name) {
+  const base = path.basename(String(name || 'file')).replace(/[^\w.\- ()&]+/g, '_').trim();
+  return base.slice(-150) || 'file';
+}
+
+async function createUploadSessionHandler(req, res, next) {
+  try {
+    const { fileName, contentType, size, origin } = req.body || {};
+    const bytes = Number(size);
+    if (!fileName) return res.status(400).json({ error: 'fileName is required' });
+    if (!Number.isFinite(bytes) || bytes <= 0) return res.status(400).json({ error: 'size must be a positive number of bytes' });
+    if (bytes > MAX_UPLOAD_BYTES) return res.status(413).json({ error: 'File is larger than the 1 GB limit' });
+    const storagePath = `${UPLOAD_PREFIX}${req.user.id}/${crypto.randomUUID()}/${safeFileName(fileName)}`;
+    const uploadUrl = await createUploadSession(storagePath, contentType || 'application/octet-stream', origin || req.headers.origin);
+    res.status(201).json({ uploadUrl, storagePath, maxBytes: MAX_UPLOAD_BYTES });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function uploadStatusHandler(req, res, next) {
+  try {
+    const { uploadUrl, size } = req.body || {};
+    // Only ever query our own bucket's upload sessions — never an arbitrary URL.
+    const allowed = `https://storage.googleapis.com/upload/storage/v1/b/${bucket.name}/o?`;
+    if (typeof uploadUrl !== 'string' || !uploadUrl.startsWith(allowed)) {
+      return res.status(400).json({ error: 'Not an upload session of this bucket' });
+    }
+    const bytes = Number(size);
+    if (!Number.isFinite(bytes) || bytes <= 0) return res.status(400).json({ error: 'size must be a positive number of bytes' });
+    res.json(await uploadSessionOffset(uploadUrl, bytes));
+  } catch (err) {
+    next(err);
+  }
+}
+
+// Validates a browser-uploaded object before a document points at it: it must
+// sit under this user's upload prefix, exist, and be within the size limit.
+async function resolveStoredUpload(req, storagePath) {
+  const mine = `${UPLOAD_PREFIX}${req.user.id}/`;
+  if (typeof storagePath !== 'string' || !storagePath.startsWith(mine) || storagePath.includes('..')) {
+    return { error: 'storagePath is not one of your uploads' };
+  }
+  const stored = await describeStoredFile(storagePath);
+  if (!stored) return { error: 'Uploaded file not found — upload it again' };
+  if (stored.size > MAX_UPLOAD_BYTES) {
+    await deleteFile(storagePath).catch(() => {});
+    return { error: 'File is larger than the 1 GB limit' };
+  }
+  return { url: stored.url, size: sizeLabel(stored.size), name: path.basename(storagePath) };
 }
 
 // Multipart sends a repeated `reviewers` field as an array and a single one as
@@ -93,6 +158,14 @@ async function createDocument(req, res, next) {
       issuedAt = d.toISOString();
     }
 
+    // A file the browser already put in storage (direct upload) — checked
+    // before anything is written so a bad path never leaves a half-made document.
+    let directUpload = null;
+    if (body.storagePath) {
+      directUpload = await resolveStoredUpload(req, body.storagePath);
+      if (directUpload.error) return res.status(400).json({ error: directUpload.error });
+    }
+
     const docType = await lookupModel.getDocTypeByName(pool, body.type);
     const cnt = (await documentModel.countForProject(pool, body.project)) + 1;
     const ref = `${project.pid}-${docType?.refCode || 'DOC'}-${String(cnt).padStart(3, '0')}`;
@@ -121,6 +194,8 @@ async function createDocument(req, res, next) {
       id: genId('d'), ref, project: body.project, type: body.type, title: body.title,
       disciplines: [body.discipline], firm: body.firm, submittedBy, reviewers,
       status: archivedStatus || 'Submitted', flow: archived ? 'Completed' : 'In-Process', priority: body.priority || 'Medium', round: 1, category,
+      // New submissions follow the site review workflow; archive imports don't.
+      step: archived ? null : reviewers.length ? 'engineers' : 'assign',
       dueDays: docType?.defaultDueDays ?? 14, created, updated: created, storage: `/${project.pid}/${category}/`,
       docNo, originator, functional, spatial, form, discCode, stageCode, stage, reasonForIssue,
       createdByOrg: firmRow?.name || 'Archcorp Architectural Engineering',
@@ -129,7 +204,10 @@ async function createDocument(req, res, next) {
 
     let originalName;
     let stored;
-    if (req.file) {
+    if (directUpload) {
+      originalName = safeFileName(body.fileName || directUpload.name);
+      stored = { url: directUpload.url, size: directUpload.size };
+    } else if (req.file) {
       originalName = req.file.originalname;
       stored = await storeUploadedFile(doc.id, 'in', 1, req.file);
     } else {
@@ -158,21 +236,10 @@ async function createDocument(req, res, next) {
         role: normalizeRole(req.user.role), round: 1, comment: `Rev 1 submitted${remarks ? ': ' + remarks.slice(0, 40) : ''}`,
       });
 
-    // Tagged engineers hear about it straight away (socket + push) — the whole
-    // point of tagging is that the file reaches them without a second step.
-    const notifyTo = archived ? [] : reviewers.filter((pid) => pid !== submittedBy);
-    // The document is already saved, so a failed notification must not turn
-    // the request into an error (the client would retry and create a duplicate).
-    if (notifyTo.length) {
-      try {
-        await notificationService.create(pool, {
-          id: genId('n'), to: notifyTo, from: submittedBy, docId: doc.id, project: body.project,
-          text: `${req.user.name} tagged you to review ${docNo || ref} — ${doc.title}`, kind: 'review', at: now,
-        });
-      } catch (err) {
-        console.error('Tag notification failed:', err.message);
-      }
-    }
+    // Tagged engineers (or DC, when nobody was tagged) hear about it straight
+    // away. The document is already saved, so a failed notification must not
+    // turn the request into an error (the client would retry and duplicate it).
+    if (!archived) await workflowService.onSubmitted(pool, req.user, { ...doc, docNo });
 
     const document = await documentModel.getByIdFull(pool, doc.id);
     res.status(201).json({ document, historyEntries: [historyEntry] });
@@ -251,6 +318,15 @@ async function review(req, res, next) {
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
 
+    // Workflow documents: this endpoint is the RE's decision (kept so older
+    // clients that only know /review still work); every other step has its
+    // own action on POST /documents/{id}/workflow.
+    if (doc.step) {
+      const { historyEntries } = await workflowService.act(pool, req.user, doc, 'decide', req.body);
+      const document = await documentModel.getByIdFull(pool, id);
+      return res.json({ document, historyEntries });
+    }
+
     const now = new Date().toISOString();
     const statusRow = await lookupModel.getStatusByName(pool, status);
     const flow = statusRow?.isCompletedFlow ? 'Completed' : 'In-Process';
@@ -275,6 +351,10 @@ async function review(req, res, next) {
       id: genId('h'), doc: id, project: doc.project, at: now, action: status, actor: actorId, role,
       round: doc.round, comment: trimmedNarration || `Decision: ${status}`,
     });
+    await workflowService.notify(pool, {
+      to: [doc.submittedBy, ...doc.reviewers], from: actorId, doc, kind: 'decision',
+      text: `${doc.docNo || doc.ref} — ${status}${trimmedNarration ? ': ' + trimmedNarration.slice(0, 100) : ''}`,
+    });
 
     const document = await documentModel.getByIdFull(pool, id);
     res.json({ document, historyEntries: [historyEntry] });
@@ -283,6 +363,9 @@ async function review(req, res, next) {
   }
 }
 
+// The next revision. Takes the contractor's new file (multipart `file`, or
+// `storagePath` from a direct upload); a placeholder PDF is only used by older
+// clients that send none, and only for documents outside the workflow.
 async function resubmit(req, res, next) {
   try {
     const pool = await getPool();
@@ -291,25 +374,84 @@ async function resubmit(req, res, next) {
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
 
+    if (doc.step) {
+      if (doc.step !== 'revise') {
+        return res.status(409).json({ error: 'Only a document returned for revision can be re-submitted', step: doc.step });
+      }
+      const allowed = req.user.role === 'Admin' || (req.user.role === 'Contractor' && (!req.user.firm || req.user.firm === doc.firm));
+      if (!allowed) return res.status(403).json({ error: 'Only the contractor (or DC on their behalf) can re-submit' });
+    }
+
+    let directUpload = null;
+    if (req.body?.storagePath) {
+      directUpload = await resolveStoredUpload(req, req.body.storagePath);
+      if (directUpload.error) return res.status(400).json({ error: directUpload.error });
+    }
+    if (doc.step && !directUpload && !req.file) {
+      return res.status(400).json({ error: 'The revised file is required (file or storagePath)' });
+    }
+
     const now = new Date().toISOString();
     const round = doc.round + 1;
-    await documentModel.resubmit(pool, id, { round, status: 'Submitted', flow: 'In-Process', updated: now });
+    let stored;
+    let originalName;
+    if (directUpload) {
+      originalName = safeFileName(req.body.fileName || directUpload.name);
+      stored = { url: directUpload.url, size: directUpload.size };
+    } else if (req.file) {
+      originalName = req.file.originalname;
+      stored = await storeUploadedFile(id, 'in', round, req.file);
+    } else {
+      originalName = `${doc.ref}_R${round}.pdf`;
+      stored = await storePlaceholder(id, 'in', round, doc.title);
+    }
 
-    const stored = await storePlaceholder(id, 'in', round, doc.title);
+    if (doc.step) {
+      await documentModel.updateWorkflow(pool, id, {
+        round, status: 'Re-submitted', flow: 'In-Process', step: doc.reviewers.length ? 'engineers' : 'assign', reviewedBy: [], updated: now,
+      });
+    } else {
+      await documentModel.resubmit(pool, id, { round, status: 'Submitted', flow: 'In-Process', updated: now });
+    }
     await documentModel.insertFile(pool, {
-      documentId: id, kind: 'in', originalName: `${doc.ref}_R${round}.pdf`, storedName: stored.url, version: round,
-      sizeLabel: stored.size, uploadedAt: now,
+      documentId: id, kind: 'in', originalName, storedName: stored.url, version: round, sizeLabel: stored.size, uploadedAt: now,
     });
 
+    const remarks = (req.body?.remarks || '').trim();
     const role = normalizeRole(req.user.role);
+    if (remarks) {
+      await threadModel.insert(pool, {
+        id: genId('sn'), documentId: id, seqIndex: await threadModel.getNextSeqIndex(pool, id),
+        by: actorId, role, type: 'comment', loc: null, status: null, txt: remarks, parent: null, at: now,
+      });
+    }
     const historyEntry = await historyModel.insert(pool, {
-      id: genId('h'), doc: id, project: doc.project, at: now, action: 'Submitted', actor: actorId, role, round,
-      comment: `Rev ${round} re-submitted addressing prior comments`,
+      id: genId('h'), doc: id, project: doc.project, at: now, action: doc.step ? 'Re-submitted' : 'Submitted', actor: actorId, role, round,
+      comment: `Rev ${round} re-submitted${remarks ? ': ' + remarks.slice(0, 60) : ' addressing prior comments'}`,
     });
+    await workflowService.onResubmitted(pool, req.user, doc, round);
 
     const document = await documentModel.getByIdFull(pool, id);
     res.json({ document, historyEntries: [historyEntry] });
   } catch (err) {
+    next(err);
+  }
+}
+
+// POST /documents/:id/workflow — one step of the site review workflow
+// (services/workflow.service.js holds the rules for each action).
+async function workflowAction(req, res, next) {
+  try {
+    const pool = await getPool();
+    const { id } = req.params;
+    const doc = await documentModel.getByIdFull(pool, id);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    const { action, ...body } = req.body || {};
+    const result = await workflowService.act(pool, req.user, doc, action, body);
+    const document = await documentModel.getByIdFull(pool, id);
+    res.json({ document, ...result });
+  } catch (err) {
+    if (err.status === 409 && err.step !== undefined) return res.status(409).json({ error: err.message, step: err.step });
     next(err);
   }
 }
@@ -481,11 +623,16 @@ async function proxyFile(req, res, next) {
     if (!file?.url) return res.status(404).json({ error: 'File not available' });
 
     const upstream = await fetch(file.url);
-    if (!upstream.ok) return res.status(502).json({ error: 'Could not fetch source file' });
-    const buffer = Buffer.from(await upstream.arrayBuffer());
+    if (!upstream.ok || !upstream.body) return res.status(502).json({ error: 'Could not fetch source file' });
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/pdf');
-    res.send(buffer);
+    const len = upstream.headers.get('content-length');
+    if (len) res.setHeader('Content-Length', len);
+    // Streamed through, never buffered — files can now be up to 1 GB.
+    await pipeline(Readable.fromWeb(upstream.body), res);
   } catch (err) {
+    // Mid-stream failure (often just the viewer closing the tab): the headers
+    // are gone, so the JSON error handler can't answer — just end the socket.
+    if (res.headersSent) return res.destroy();
     next(err);
   }
 }
@@ -530,7 +677,22 @@ async function sendEmailLog(req, res, next) {
   }
 }
 
+// Admin (DC) only — enforced on the route. Permanently removes the document
+// and its files/thread/history/markups/notifications rows (see documentModel.remove).
+async function removeDocument(req, res, next) {
+  try {
+    const pool = await getPool();
+    const doc = await documentModel.getByIdFull(pool, req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    await documentModel.remove(pool, doc.id);
+    res.status(204).send();
+  } catch (err) {
+    next(err);
+  }
+}
+
 module.exports = {
-  list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit,
+  list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit, workflowAction,
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
+  createUploadSession: createUploadSessionHandler, uploadStatus: uploadStatusHandler, removeDocument,
 };

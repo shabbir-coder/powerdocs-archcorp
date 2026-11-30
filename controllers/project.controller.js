@@ -1,5 +1,6 @@
 const { getPool } = require('../config/db');
 const projectModel = require('../models/project.model');
+const employeeModel = require('../models/employee.model');
 const { genId } = require('../utils/id');
 const { withPagination } = require('../utils/listQuery');
 
@@ -50,13 +51,21 @@ async function updateEnrichment(req, res, next) {
     const { id } = req.params;
     const current = await projectModel.getById(pool, id);
     if (!current) return res.status(404).json({ error: 'Project not found' });
-    const { workflow, disciplines, categories, numbering, numberingConfig } = req.body;
+    const { workflow, disciplines, categories, numbering, numberingConfig, re } = req.body;
+    // RE = the project's approver in the site review workflow: an active Admin/Reviewer, or null to clear.
+    if (re !== undefined && re !== null && re !== '') {
+      const emp = typeof re === 'string' ? await employeeModel.findActiveById(pool, re) : null;
+      if (!emp || !['Admin', 'Reviewer'].includes(emp.role)) {
+        return res.status(400).json({ error: 're must be an active Admin or Reviewer employee id' });
+      }
+    }
     const merged = {
       workflow: workflow !== undefined ? workflow : current.workflow,
       disciplines: disciplines !== undefined ? disciplines : current.disciplines,
       categories: categories !== undefined ? categories : current.categories,
       numbering: numbering !== undefined ? numbering : current.numbering,
       numberingConfig: numberingConfig !== undefined ? numberingConfig : current.numberingConfig,
+      re: re !== undefined ? re || null : current.re,
     };
     const project = await projectModel.updateEnrichment(pool, id, merged);
     res.json({ project });

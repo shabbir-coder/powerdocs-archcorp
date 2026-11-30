@@ -191,8 +191,16 @@ async function refresh(req, res, next) {
   }
 }
 
-async function me(req, res) {
-  res.json({ user: req.user });
+// signatureUrl: the saved approval signature (staff only), so the RE's
+// approve dialog can offer "use my saved signature".
+async function me(req, res, next) {
+  try {
+    const signatureUrl = req.user.role === 'Contractor' ? null
+      : await employeeModel.getSignatureUrl(await getPool(), req.user.id).catch(() => null);
+    res.json({ user: { ...req.user, signatureUrl } });
+  } catch (err) {
+    next(err);
+  }
 }
 
 // ---------------------------------------------------------------------------

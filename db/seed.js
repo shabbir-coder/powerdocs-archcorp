@@ -43,6 +43,9 @@ const docTypes = [
 const statuses = [
   { id: 'Submitted', cssClass: 's-submitted', reviewCode: 'NA', isCompletedFlow: false },
   { id: 'Under Review', cssClass: 's-review', reviewCode: 'NA', isCompletedFlow: false },
+  { id: 'Re-submitted', cssClass: 's-submitted', reviewCode: 'NA', isCompletedFlow: false },
+  { id: 'Reviewed', cssClass: 's-review', reviewCode: 'NA', isCompletedFlow: false },
+  { id: 'With RE', cssClass: 's-review', reviewCode: 'NA', isCompletedFlow: false },
   { id: 'Approved', cssClass: 's-approved', reviewCode: 'A', isCompletedFlow: true },
   { id: 'Approved with Comments', cssClass: 's-comments', reviewCode: 'B', isCompletedFlow: true },
   { id: 'Revise and re-submit', cssClass: 's-revise', reviewCode: 'C', isCompletedFlow: false },

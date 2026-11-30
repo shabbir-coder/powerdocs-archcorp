@@ -9,7 +9,7 @@ info:
     ## Realtime (Socket.IO)
 
     Live chat and notifications use **Socket.IO v4** (not a raw WebSocket) on the API origin,
-    e.g. `http://62.171.154.41:8099` (no `/api`), default path `/socket.io`.
+    e.g. `https://dcc.archcorp.ai` (no `/api`), default path `/socket.io`.
 
     **Connect:** pass the access token from login in the handshake: `auth: { token: "<accessToken>" }`.
     There are no separate socket keys. A missing/invalid/expired token fails the connection with
@@ -52,10 +52,10 @@ info:
     Invalid values (bad page/limit, unknown sort field, unparseable date, non-boolean flag) return **400**.
   version: "1.0.0"
 servers:
+  - url: https://dcc.archcorp.ai/api
+    description: Production (live)
   - url: http://localhost:5500/api
     description: Local development
-  - url: http://62.171.154.41:8099/api
-    description: Production
 
 tags:
   - name: Auth
@@ -92,6 +92,24 @@ tags:
       (`notification:new`), and as an FCM push to devices registered via `POST /notifications/fcm-token`.
 
       FCM push `data` (all string values): `type` = `notification`, `notificationId`, `kind`, `projectId`, `docId` (omitted if none).
+
+      **Kinds** (push title in brackets):
+      - `review` (Review requested): engineers tagged or assigned
+      - `submitted` (New submission): DC
+      - `assign` (Engineers needed): DC, when a submission has no engineers
+      - `reviewed` (Ready for DC): all engineers done
+      - `returned` (Sent back for review): engineers
+      - `approval` (Approval requested): the RE
+      - `decision` (Decision posted)
+      - `revise` (Revision requested): contractor
+      - `resubmitted` (Re-submitted)
+      - `sent` (Document issued to you): contractor
+      - `accepted` (Accepted by contractor)
+      - `status` (Status update)
+      - `followup` (Follow-up requested)
+      - `message` (New message)
+
+      Route a tapped push by `docId`.
       When the user opens a push, call `POST /notifications/{id}/read`.
   - name: ACC
 
@@ -339,13 +357,18 @@ paths:
       summary: Get the current authenticated user (from the JWT)
       responses:
         '200':
-          description: OK
+          description: OK — staff also get `signatureUrl` (their saved approval signature, or null)
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  user: { $ref: '#/components/schemas/AuthUser' }
+                  user:
+                    allOf:
+                      - $ref: '#/components/schemas/AuthUser'
+                      - type: object
+                        properties:
+                          signatureUrl: { type: string, nullable: true }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
   # ---------------- Documents ----------------
@@ -397,6 +420,14 @@ paths:
           in: query
           schema: { type: string }
           description: "Submitter person id. Comma-separated or repeated for several values."
+        - name: step
+          in: query
+          schema: { type: string }
+          description: "Workflow step (assign, engineers, dc, re, revise, approved, sent, accepted). Comma-separated or repeated."
+        - name: re
+          in: query
+          schema: { type: string }
+          description: "RE person id — e.g. `?re=<me>&step=re` is the RE's approval queue."
         - name: reviewer
           in: query
           schema: { type: string }
@@ -503,7 +534,8 @@ paths:
                   description: >-
                     Tagged reviewer employee ids — repeat the field once per reviewer (a comma-separated
                     string also works). Each tagged reviewer (other than the submitter) gets a `review`
-                    notification. Joined length must fit 200 characters.
+                    notification and the document starts at workflow step `engineers`. With none, it
+                    starts at `assign` and DC gets an `assign` notification. Joined length must fit 200 characters.
                 reviewer: { type: string, description: "Legacy single reviewer id — used when `reviewers` is absent." }
                 archived:
                   type: boolean
@@ -512,6 +544,12 @@ paths:
                     no notifications. Not allowed for Contractors (403).
                 status: { type: string, description: "Archived imports only — final status (default `For Information`)." }
                 issuedAt: { type: string, format: date-time, description: "Archived imports only — original issue date, stored as Created." }
+                storagePath:
+                  type: string
+                  description: >-
+                    Path returned by POST /documents/uploads once the browser finished uploading
+                    straight to storage (files up to 1 GB). Use instead of `file`.
+                fileName: { type: string, description: "Original file name to show — with `storagePath`." }
                 priority: { type: string }
                 originator: { type: string }
                 functional: { type: string }
@@ -523,7 +561,10 @@ paths:
                 file:
                   type: string
                   format: binary
-                  description: Optional source file (up to 50MB). A placeholder PDF is generated if omitted.
+                  description: >-
+                    Optional source file, up to 50 MB (held in API memory). For larger files (up to 1 GB)
+                    upload via POST /documents/uploads and send `storagePath`. A placeholder PDF is generated
+                    if neither is sent.
       responses:
         '201':
           description: Created
@@ -536,6 +577,68 @@ paths:
                   historyEntries:
                     type: array
                     items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /documents/uploads:
+    post:
+      tags: [Documents]
+      summary: Open a direct-to-storage resumable upload session (files up to 1 GB)
+      description: >-
+        The client PUTs the file to `uploadUrl` in chunks (multiples of 256 KiB) with a
+        `Content-Range: bytes start-end/total` header — 308 means "send the next chunk",
+        200/201 means done. The session is bound to `origin`, so storage answers that origin's
+        CORS requests. Then pass `storagePath` to POST /documents.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fileName, size]
+              properties:
+                fileName: { type: string }
+                contentType: { type: string }
+                size: { type: integer, description: Bytes, at most 1073741824 }
+                origin: { type: string, description: "Browser origin the upload runs from (defaults to the request's Origin header)." }
+      responses:
+        '201':
+          description: Session opened
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  uploadUrl: { type: string }
+                  storagePath: { type: string }
+                  maxBytes: { type: integer }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '413': { description: Larger than 1 GB }
+
+  /documents/uploads/status:
+    post:
+      tags: [Documents]
+      summary: How many bytes of an upload session are stored (to resume after a dropped connection)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [uploadUrl, size]
+              properties:
+                uploadUrl: { type: string }
+                size: { type: integer }
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  offset: { type: integer, description: Next byte to send }
+                  complete: { type: boolean }
+                  expired: { type: boolean }
         '400': { $ref: '#/components/responses/BadRequest' }
 
   /documents/{id}/file:
@@ -555,6 +658,20 @@ paths:
               schema: { type: string, format: binary }
         '404': { $ref: '#/components/responses/NotFound' }
         '502': { description: Could not fetch source file from storage }
+
+  /documents/{id}:
+    delete:
+      tags: [Documents]
+      summary: Permanently delete a document (Admin / DC only)
+      description: >
+        Removes the document together with its file records, comment thread, history,
+        markups, member reviews, notifications and email-log rows, in one transaction.
+        Cannot be undone. Stored files in Firebase Storage are not removed.
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /documents/{id}/comments:
     post:
@@ -641,6 +758,13 @@ paths:
     post:
       tags: [Documents]
       summary: Record a review decision for a document (advances/sets status)
+      description: |
+        **Documents without `step`** (created before the site review workflow): sets the status
+        directly, as before, and notifies the submitter and tagged reviewers (`decision`).
+
+        **Workflow documents** (`step` present): this is the RE's decision and behaves exactly like
+        `POST /documents/{id}/workflow` with `action: decide`. It only works at step `re`, for the
+        RE the document was sent to (403/409 otherwise). Approvals need `signature` or a saved one.
       parameters: [ $ref: '#/components/parameters/DocumentId' ]
       requestBody:
         required: true
@@ -650,8 +774,9 @@ paths:
               type: object
               required: [status]
               properties:
-                status: { type: string, description: One of the configured DccStatuses names }
+                status: { type: string, description: One of the configured DccStatuses names (workflow documents — Approved, Approved with Comments, Revise and re-submit, Rejected) }
                 narration: { type: string }
+                signature: { type: string, description: "Workflow documents only: PNG/JPEG data URL of the RE's signature (see the workflow endpoint)." }
       responses:
         '200':
           description: OK
@@ -669,8 +794,35 @@ paths:
   /documents/{id}/resubmit:
     post:
       tags: [Documents]
-      summary: Resubmit a document (bumps round, resets to Submitted/In-Process)
+      summary: Re-submit the next revision with its file (bumps round)
+      description: |
+        Send the revised file as multipart `file` (up to 50 MB), or upload it first with
+        `POST /documents/uploads` (up to 1 GB) and send `storagePath` + `fileName` as JSON.
+
+        **Workflow documents:** only at step `revise`, by a contractor of the document's firm (or
+        Admin on their behalf), and the file is required. Status becomes `Re-submitted`, step goes
+        back to `engineers` (each engineer reviews again) and the engineers, DC and RE are notified
+        (`resubmitted`).
+
+        **Older documents:** status `Submitted`; the file is optional (a placeholder PDF is stored
+        when none is sent, as before).
       parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      requestBody:
+        required: false
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+                remarks: { type: string, description: Response to the comments — added to the thread }
+          application/json:
+            schema:
+              type: object
+              properties:
+                storagePath: { type: string, description: From POST /documents/uploads }
+                fileName: { type: string }
+                remarks: { type: string }
       responses:
         '200':
           description: OK
@@ -683,7 +835,91 @@ paths:
                   historyEntries:
                     type: array
                     items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400': { description: Revised file missing (workflow documents) or invalid storagePath }
+        '403': { description: Not the document's contractor (or Admin) }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Workflow document not at step revise }
+
+  /documents/{id}/workflow:
+    post:
+      tags: [Documents]
+      summary: Move a document through the site review workflow (Engineers → DC → RE → contractor)
+      description: |
+        Documents submitted after the workflow went live carry `step`; older documents don't, and
+        this endpoint returns 409 for them (they keep `/review`).
+
+        | step | waiting on | actions |
+        |---|---|---|
+        | `assign` | DC (Admin) | `assign` |
+        | `engineers` | tagged engineers | `reviewed` (each engineer) · DC: `assign`, `forward` (early) |
+        | `dc` | DC | `forward`, `send-back`, `assign` |
+        | `re` | the RE (`document.re`) | `decide` · DC: `send-back` |
+        | `revise` | contractor | `POST /documents/{id}/resubmit` with the new file |
+        | `approved` | DC | `send-to-contractor` |
+        | `sent` | contractor | `accept` (or DC on their behalf) |
+        | `accepted` | — | done |
+
+        **Actions**
+        - `assign` (Admin): `reviewers` (required). Step becomes `engineers`; newly tagged engineers get `review`.
+        - `reviewed` (a tagged engineer): optional `comment`. When every engineer has reviewed, step becomes `dc`, status `Reviewed`, and DC gets `reviewed`.
+        - `forward` (Admin): `re` (optional; defaults to the project's RE from `POST /projects/{id}/config`), optional `comment`. Status becomes `With RE`; the RE gets `approval`.
+        - `send-back` (Admin): `comment` (required). Back to `engineers`, reviews reset; engineers get `returned`.
+        - `decide` (the RE only): `status` = Approved | Approved with Comments | Revise and re-submit | Rejected, plus optional `narration`.
+          - **Approvals:** need `signature`, a PNG/JPEG data URL (max 1 MB), or a previously saved one. It is saved for next time unless `saveSignature: false`. The signature is stamped on page 1 of the PDF (or on a one-page approval sheet for non-PDF or very large files), which becomes `outFile`. Step becomes `approved`; DC gets `decision`.
+          - **Revise and Rejected:** step becomes `revise`; the contractor gets `revise` plus an email.
+        - `send-to-contractor` (Admin): `to` (optional; defaults to the firm's contractors on the project), optional `remarks`. Issues a transmittal and emails it. Step becomes `sent`; contractors get `sent`.
+        - `accept` (the document's contractor, or Admin on their behalf): optional `comment`. Step becomes `accepted`; DC and the RE get `accepted`.
+
+        Every hand-over is saved as a notification and pushed (see the Notifications tag for kinds).
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [assign, reviewed, forward, send-back, decide, send-to-contractor, accept] }
+                reviewers: { type: array, items: { type: string }, description: assign }
+                comment: { type: string, description: assign / reviewed / forward / send-back / accept }
+                re: { type: string, description: forward — RE employee id (default the project's RE) }
+                status: { type: string, enum: [Approved, Approved with Comments, Revise and re-submit, Rejected], description: decide }
+                narration: { type: string, description: decide }
+                signature: { type: string, description: "decide (approvals) — data:image/png;base64,…" }
+                saveSignature: { type: boolean, default: true, description: decide — keep the signature for next time }
+                to: { type: array, items: { type: string }, description: send-to-contractor — recipient person ids }
+                remarks: { type: string, description: send-to-contractor — transmittal remarks }
+            examples:
+              engineerReviewed: { summary: Engineer finished, value: { action: reviewed, comment: Checked against spec — 2 snags raised } }
+              forwardToRe: { summary: DC forwards to the project RE, value: { action: forward, comment: Engineers' snags attached } }
+              reApproves: { summary: RE approves with signature, value: { action: decide, status: Approved with Comments, narration: Proceed subject to snag 3, signature: 'data:image/png;base64,iVBORw0KGgo…' } }
+              reReturns: { summary: RE asks for revision, value: { action: decide, status: Revise and re-submit, narration: Address snags 1-4 } }
+              sendToContractor: { summary: DC issues it, value: { action: send-to-contractor, remarks: Issued for construction } }
+              accept: { summary: Contractor accepts, value: { action: accept } }
+      responses:
+        '200':
+          description: Step done
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  document: { $ref: '#/components/schemas/Document' }
+                  historyEntries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
+                  transmittal: { type: object, description: send-to-contractor only }
+        '400': { description: Missing/invalid field (e.g. no signature to approve, no RE set) }
+        '403': { description: Not allowed for your role at this step }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Wrong step for this action (or a document that predates the workflow)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  step: { type: string }
 
   /documents/{id}/mode:
     post:
@@ -1172,6 +1408,7 @@ paths:
                 categories: { type: array, items: { type: string } }
                 numbering: { type: string }
                 numberingConfig: { type: object }
+                re: { type: string, nullable: true, description: "The project's RE (active Admin/Reviewer employee id) — default approver in the site review workflow; null clears it" }
       responses:
         '200':
           description: OK
@@ -2512,6 +2749,92 @@ paths:
                   notifications:
                     type: array
                     items: { $ref: '#/components/schemas/Notification' }
+    post:
+      tags: [Notifications]
+      summary: Send a notification (stored + live + push) to people on a project
+      description: |
+        Creates a real notification, the same kind the review flow creates:
+        - saved, so recipients see it in `GET /notifications`;
+        - sent live over Socket.IO (`notification:new`) to recipients and Admins;
+        - pushed through FCM to every device the recipients registered with `POST /notifications/fcm-token`.
+
+        The response waits for FCM, so `push` shows whether it reached any device.
+
+        **Push payload** (what the mobile app receives):
+        - Title: by `kind`. `review` is "Review requested", `followup` is "Follow-up requested",
+          `decision` is "Decision posted" and `message` is "New message".
+        - Body: `text` (HTML tags stripped).
+        - `data`: `type` = `notification`, `notificationId`, `kind`, `projectId`, `docId` (omitted if none).
+
+        **Who can send to whom**
+        - The caller must have access to the project: Admin, or assigned to it.
+        - Each recipient must be on the project team.
+        - Admin may also notify any active employee or contractor.
+
+        Sending to yourself is allowed, which is handy for testing from a phone.
+        For push-only debugging without saving anything, use `POST /notifications/test-push`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, text]
+              properties:
+                to:
+                  type: array
+                  items: { type: string }
+                  minItems: 1
+                  maxItems: 50
+                  description: Recipient person ids (employee `e_…` or contractor `c_…`). A comma-separated string is also accepted.
+                text: { type: string, maxLength: 1000, description: Notification text; also the push body. }
+                kind:
+                  type: string
+                  enum: [review, followup, decision, message]
+                  default: message
+                  description: Sets the push title and lets the app group or route the notification.
+                project: { type: string, description: Project id. Required unless `docId` is given. }
+                docId: { type: string, description: Optional document the notification is about. Its project is used when `project` is omitted. }
+            examples:
+              message:
+                summary: Plain message to two people
+                value: { to: [e_pd36, c_93000cf3], project: '<project id>', text: Please check the latest drawings before site visit. }
+              aboutDocument:
+                summary: Review request about a document
+                value: { to: [e_pd36], docId: '<document id>', kind: review, text: Please review this shop drawing today. }
+      responses:
+        '201':
+          description: Notification saved and delivered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notification: { $ref: '#/components/schemas/Notification' }
+                  push:
+                    type: object
+                    properties:
+                      devices: { type: integer, description: Registered devices of all recipients }
+                      successCount: { type: integer }
+                      failureCount: { type: integer }
+                      errors:
+                        type: array
+                        items: { type: string }
+                        description: Distinct FCM error codes, e.g. `messaging/mismatched-credential`.
+                  hint: { type: string, description: Present when no recipient has a registered device. }
+        '400':
+          description: >
+            Missing or invalid `to`, `text`, `kind` or `project`. Recipients that aren't on the team
+            or don't exist are listed in `invalid`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }
+                  invalid: { type: array, items: { type: string } }
+        '403': { description: No access to the project }
+        '404': { description: Document not found }
 
   /notifications/read:
     post:
@@ -2551,7 +2874,7 @@ paths:
       description: >
         Call after login and whenever the FCM token refreshes. Upserts by token;
         a token previously registered to another user moves to the caller.
-        The app must be registered in the `powerdocs-dcc` Firebase project.
+        The app must be registered in the `archcorp-dcc` Firebase project (the server sends pushes through it).
       requestBody:
         required: true
         content:
@@ -2909,6 +3232,12 @@ components:
         reasonForIssue: { type: string, nullable: true }
         createdByOrg: { type: string, nullable: true }
         revisions: { type: array, items: { $ref: '#/components/schemas/RevisionEntry' } }
+        step:
+          type: string
+          enum: [assign, engineers, dc, re, revise, approved, sent, accepted]
+          description: Site review workflow step (see POST /documents/{id}/workflow). Absent on documents that predate the workflow.
+        re: { type: string, description: RE (approver) the document was forwarded to }
+        reviewedBy: { type: array, items: { type: string }, description: Tagged engineers who marked the current round reviewed }
 
     Client:
       type: object
@@ -2941,6 +3270,7 @@ components:
         numbering: { type: string, nullable: true }
         numberingConfig: { type: object, nullable: true }
         accId: { type: string, nullable: true }
+        re: { type: string, nullable: true, description: The project's RE (approver in the site review workflow) }
     ProjectInput:
       type: object
       required: [pid, name, client, city, status, start]

@@ -4,8 +4,18 @@ const deviceTokenModel = require('../models/deviceToken.model');
 const pushService = require('../services/push.service');
 const { emitToPersons } = require('../realtime/notification.socket');
 const { withPagination } = require('../utils/listQuery');
+const notificationService = require('../services/notification.service');
+const assignmentModel = require('../models/assignment.model');
+const documentModel = require('../models/document.model');
+const employeeModel = require('../models/employee.model');
+const contractorModel = require('../models/contractor.model');
+const { genId } = require('../utils/id');
 
 const PLATFORMS = ['android', 'ios', 'web'];
+const SEND_KINDS = ['review', 'followup', 'decision', 'message'];
+const MAX_RECIPIENTS = 50;
+const MAX_TEXT = 1000;
+const TO_PERSONS_MAX = 400; // DccNotifications.ToPersons is NVARCHAR(400)
 
 function isAdmin(req) {
   return req.user.role === 'Admin';
@@ -125,4 +135,81 @@ async function testPush(req, res, next) {
   }
 }
 
-module.exports = { markRead, markOneRead, list, registerDeviceToken, removeDeviceToken, testPush };
+function summarizePush(results) {
+  const successCount = results.filter((r) => r.success).length;
+  return {
+    devices: results.length,
+    successCount,
+    failureCount: results.length - successCount,
+    errors: [...new Set(results.filter((r) => !r.success).map((r) => r.error?.code).filter(Boolean))],
+  };
+}
+
+// POST /notifications: send a real notification to people on a project. It is
+// saved (GET /notifications), sent live over Socket.IO and pushed to the
+// recipients' devices; the response waits for the push so the caller can see
+// whether it reached any device. Recipients must be on the project team;
+// Admin may also notify any active employee/contractor.
+async function send(req, res, next) {
+  try {
+    const body = req.body || {};
+    const rawTo = Array.isArray(body.to) ? body.to : typeof body.to === 'string' ? body.to.split(',') : [];
+    const to = [...new Set(rawTo.filter((x) => typeof x === 'string').map((x) => x.trim()).filter(Boolean))];
+    if (!to.length) return res.status(400).json({ error: 'to (one or more person ids) is required' });
+    if (to.length > MAX_RECIPIENTS || to.join(',').length > TO_PERSONS_MAX) {
+      return res.status(400).json({ error: `Too many recipients (max ${MAX_RECIPIENTS}, ${TO_PERSONS_MAX} characters of ids)` });
+    }
+
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!text || text.length > MAX_TEXT) return res.status(400).json({ error: `text (1-${MAX_TEXT} characters) is required` });
+
+    const kind = body.kind === undefined ? 'message' : body.kind;
+    if (!SEND_KINDS.includes(kind)) return res.status(400).json({ error: `kind must be one of: ${SEND_KINDS.join(', ')}` });
+
+    const pool = await getPool();
+    let project = typeof body.project === 'string' ? body.project.trim() : '';
+    let docId;
+    if (body.docId !== undefined && body.docId !== null && body.docId !== '') {
+      const doc = typeof body.docId === 'string' ? await documentModel.getByIdFull(pool, body.docId.trim()) : null;
+      if (!doc) return res.status(404).json({ error: 'Document not found' });
+      if (project && project !== doc.project) return res.status(400).json({ error: 'docId does not belong to project' });
+      project = doc.project;
+      docId = doc.id;
+    }
+    if (!project) return res.status(400).json({ error: 'project (or docId) is required' });
+    if (!(await assignmentModel.canAccessProject(pool, project, req.user.id, req.user.role))) {
+      return res.status(403).json({ error: 'You do not have access to this project' });
+    }
+
+    const team = new Set((await assignmentModel.getForProject(pool, project)).map((m) => m.a));
+    const outside = to.filter((pid) => !team.has(pid));
+    if (outside.length) {
+      const unknown = [];
+      for (const pid of outside) {
+        const known = isAdmin(req)
+          && ((await employeeModel.findActiveById(pool, pid)) || (await contractorModel.findActiveById(pool, pid)));
+        if (!known) unknown.push(pid);
+      }
+      if (unknown.length) {
+        return res.status(400).json({
+          error: isAdmin(req) ? 'Unknown or inactive person id(s)' : 'Recipients must be on the project team',
+          invalid: unknown,
+        });
+      }
+    }
+
+    const notification = await notificationModel.insert(pool, {
+      id: genId('n'), to, from: req.user.id, docId, project, text, kind, at: new Date().toISOString(),
+    });
+    const push = summarizePush(await notificationService.deliver(notification));
+    res.status(201).json({
+      notification,
+      push,
+      ...(push.devices === 0 && { hint: 'Saved and sent live, but none of the recipients has a registered device (they need to log in on the mobile app).' }),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+module.exports = { markRead, markOneRead, list, send, registerDeviceToken, removeDeviceToken, testPush };

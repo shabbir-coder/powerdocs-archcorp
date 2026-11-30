@@ -85,4 +85,18 @@ async function remove(pool, id) {
   await pool.request().input('id', id).query('UPDATE dbo.DccEmployees SET IsActive = 0 WHERE Id = @id');
 }
 
-module.exports = { getAll, list, getById, findActiveById, findByEmail, setPassword, insertMany, insert, update, remove };
+async function getSignatureUrl(pool, id) {
+  const { recordset } = await pool.request().input('id', id).query('SELECT SignatureUrl FROM dbo.DccEmployees WHERE Id = @id');
+  return recordset[0]?.SignatureUrl || null;
+}
+
+async function setSignatureUrl(pool, id, url) {
+  await pool.request().input('id', id).input('url', url).query('UPDATE dbo.DccEmployees SET SignatureUrl = @url WHERE Id = @id');
+}
+
+async function listActiveAdmins(pool) {
+  const { recordset } = await pool.request().query("SELECT Id FROM dbo.DccEmployees WHERE Role = 'Admin' AND IsActive = 1");
+  return recordset.map((r) => r.Id);
+}
+
+module.exports = { getSignatureUrl, setSignatureUrl, listActiveAdmins, getAll, list, getById, findActiveById, findByEmail, setPassword, insertMany, insert, update, remove };

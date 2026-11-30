@@ -15,10 +15,11 @@ function mapRow(r) {
     numbering: r.Numbering || undefined,
     numberingConfig: r.NumberingConfig ? JSON.parse(r.NumberingConfig) : undefined,
     accId: r.AccId || undefined,
+    re: r.ReId || undefined, // the project's RE (approver in the site review workflow)
   };
 }
 
-const COLUMNS = 'Id, Pid, Name, ClientId, City, Status, StartDate, Workflow, Disciplines, Categories, Numbering, NumberingConfig, AccId';
+const COLUMNS = 'Id, Pid, Name, ClientId, City, Status, StartDate, Workflow, Disciplines, Categories, Numbering, NumberingConfig, AccId, ReId';
 
 async function getAll(pool) {
   const { recordset } = await pool.request().query(`SELECT ${COLUMNS} FROM dbo.DccProjects WHERE IsActive = 1 ORDER BY Pid`);
@@ -94,8 +95,9 @@ async function updateEnrichment(pool, id, p) {
     .input('categories', p.categories?.length ? p.categories.join(',') : null)
     .input('numbering', p.numbering || null)
     .input('numberingConfig', p.numberingConfig ? JSON.stringify(p.numberingConfig) : null)
+    .input('re', p.re || null)
     .query(`UPDATE dbo.DccProjects SET Workflow = @workflow, Disciplines = @disciplines, Categories = @categories,
-            Numbering = @numbering, NumberingConfig = @numberingConfig WHERE Id = @id`);
+            Numbering = @numbering, NumberingConfig = @numberingConfig, ReId = @re WHERE Id = @id`);
   return getById(pool, id);
 }
 

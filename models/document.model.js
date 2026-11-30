@@ -1,3 +1,4 @@
+const { sql } = require('../config/db');
 const { bindInClause } = require('../utils/sql');
 const { Filters, parsePaging, parseSort, runList } = require('../utils/listQuery');
 
@@ -62,6 +63,10 @@ function mapDocumentRow(r, files, thread, memberReviews, fileHistory) {
     reasonForIssue: r.ReasonForIssue || undefined,
     createdByOrg: r.CreatedByOrg || undefined,
     revisions: mapRevisions((fileHistory && fileHistory[r.Id]) || [], r.Round, r.Flow),
+    // Site review workflow — absent on documents that predate it (single-decision review).
+    step: r.Step || undefined,
+    re: r.ReId || undefined,
+    reviewedBy: r.Step ? (r.ReviewedIds || '').split(',').filter(Boolean) : undefined,
   };
 }
 
@@ -103,7 +108,8 @@ async function getInFileHistory(pool, docIds) {
 
 const DOC_COLUMNS = `Id, Ref, ProjectId, Type, Title, Disciplines, FirmId, SubmittedBy, ReviewerIds, Status, Flow,
   Priority, Round, Category, DueDays, Created, Updated, Storage, Activity, LeadDays, Material, Qty, Mode,
-  DocNo, Originator, Functional, Spatial, Form, DiscCode, StageCode, Stage, ReasonForIssue, CreatedByOrg`;
+  DocNo, Originator, Functional, Spatial, Form, DiscCode, StageCode, Stage, ReasonForIssue, CreatedByOrg,
+  Step, ReId, ReviewedIds`;
 
 // SQL Server rejects a request with more than 2,100 parameters, and each id in
 // an IN clause is one — so an unpaged list (thousands of docs once PowerDocs is
@@ -146,7 +152,7 @@ async function listFull(pool, query) {
     .in('category', 'Category').in('priority', 'Priority').in('firm', 'FirmId').in('submittedBy', 'SubmittedBy')
     .in('mode', 'Mode').in('stage', 'Stage').in('stageCode', 'StageCode').in('discCode', 'DiscCode')
     .in('originator', 'Originator').in('createdByOrg', 'CreatedByOrg').in('reasonForIssue', 'ReasonForIssue')
-    .in('activity', 'Activity').intIn('round', 'Round').intIn('revision', 'Round', 1)
+    .in('activity', 'Activity').in('step', 'Step').in('re', 'ReId').intIn('round', 'Round').intIn('revision', 'Round', 1)
     .inCsv('discipline', 'Disciplines').inCsv('reviewer', 'ReviewerIds')
     .dateRange('createdFrom', 'createdTo', 'Created').dateRange('updatedFrom', 'updatedTo', 'Updated')
     .flag('overdue', OVERDUE, `NOT ${OVERDUE}`);
@@ -177,11 +183,13 @@ async function insert(pool, doc) {
     .input('spatial', doc.spatial || null).input('form', doc.form || null).input('discCode', doc.discCode || null)
     .input('stageCode', doc.stageCode || null).input('stage', doc.stage || null)
     .input('reasonForIssue', doc.reasonForIssue || null).input('createdByOrg', doc.createdByOrg || null)
+    .input('step', doc.step || null).input('reId', doc.re || null).input('reviewedIds', doc.step ? '' : null)
     .query(`INSERT INTO dbo.DccDocuments (${DOC_COLUMNS})
             VALUES (@id, @ref, @project, @type, @title, @disciplines, @firm, @submittedBy, @reviewerIds, @status,
                     @flow, @priority, @round, @category, @dueDays, @created, @updated, @storage, @activity, @leadDays,
                     @material, @qty, @mode,
-                    @docNo, @originator, @functional, @spatial, @form, @discCode, @stageCode, @stage, @reasonForIssue, @createdByOrg)`);
+                    @docNo, @originator, @functional, @spatial, @form, @discCode, @stageCode, @stage, @reasonForIssue, @createdByOrg,
+                    @step, @reId, @reviewedIds)`);
 }
 
 async function setMode(pool, id, mode) {
@@ -207,6 +215,24 @@ async function resubmit(pool, id, { round, status, flow, updated }) {
     .query('UPDATE dbo.DccDocuments SET Round = @round, Status = @status, Flow = @flow, Updated = @updated WHERE Id = @id');
 }
 
+// Partial update for the review workflow — only the given fields change.
+const WORKFLOW_FIELDS = {
+  status: ['Status', (v) => v], flow: ['Flow', (v) => v], step: ['Step', (v) => v], re: ['ReId', (v) => v || null],
+  reviewers: ['ReviewerIds', (v) => v.join(',')], reviewedBy: ['ReviewedIds', (v) => v.join(',')],
+  round: ['Round', (v) => v], updated: ['Updated', (v) => v],
+};
+async function updateWorkflow(pool, id, fields) {
+  const request = pool.request().input('id', id);
+  const sets = [];
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined || !WORKFLOW_FIELDS[key]) continue;
+    const [column, toDb] = WORKFLOW_FIELDS[key];
+    request.input(key, toDb(value));
+    sets.push(`${column} = @${key}`);
+  }
+  if (sets.length) await request.query(`UPDATE dbo.DccDocuments SET ${sets.join(', ')} WHERE Id = @id`);
+}
+
 async function touchUpdated(pool, id, updated) {
   await pool.request().input('id', id).input('updated', updated)
     .query('UPDATE dbo.DccDocuments SET Updated = @updated WHERE Id = @id');
@@ -218,6 +244,36 @@ async function countForProject(pool, projectId) {
   return recordset[0].n;
 }
 
+// Every table with a foreign key to DccDocuments (checked against
+// sys.foreign_keys) — child rows go first, all in one transaction, so a
+// failure leaves the document fully intact. DccNotificationReads hangs off
+// DccNotifications, so its rows are cleared before the notifications.
+// Stored files in Firebase Storage are left alone; transmittals keep their
+// comma-list record of what was sent.
+const CHILD_TABLES = [
+  'DccDocumentFiles', 'DccDocumentThread', 'DccDocumentHistory', 'DccDocumentMarkups',
+  'DccMemberReviews', 'DccNotifications', 'DccEmailLog',
+];
+
+async function remove(pool, id) {
+  const tx = new sql.Transaction(pool);
+  await tx.begin();
+  try {
+    await new sql.Request(tx).input('id', id).query(
+      'DELETE r FROM dbo.DccNotificationReads r JOIN dbo.DccNotifications n ON n.Id = r.NotificationId WHERE n.DocumentId = @id',
+    );
+    for (const table of CHILD_TABLES) {
+      await new sql.Request(tx).input('id', id).query(`DELETE FROM dbo.${table} WHERE DocumentId = @id`);
+    }
+    await new sql.Request(tx).input('id', id).query('DELETE FROM dbo.DccDocuments WHERE Id = @id');
+    await tx.commit();
+  } catch (err) {
+    await tx.rollback().catch(() => {});
+    throw err;
+  }
+}
+
 module.exports = {
   mapDocumentRow, listFull, getByIdFull, insert, insertFile, updateReview, resubmit, touchUpdated, countForProject, setMode,
+  updateWorkflow, remove,
 };

@@ -666,3 +666,46 @@ BEGIN
     INCLUDE (OriginalName, StoredName, Version, SizeLabel)
     WITH (SORT_IN_TEMPDB = OFF);
 END
+@@SPLIT@@
+-- ============================================================
+-- Site review workflow (2026-11): Engineers -> DC -> RE (signature)
+-- -> contractor. Step is NULL for documents created before the
+-- workflow existed; those keep the original single-decision review.
+--   assign | engineers | dc | re | revise | approved | sent | accepted
+-- ============================================================
+IF COL_LENGTH('dbo.DccDocuments', 'Step') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccDocuments ADD Step VARCHAR(20) NULL;
+END
+@@SPLIT@@
+IF COL_LENGTH('dbo.DccDocuments', 'ReId') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccDocuments ADD ReId VARCHAR(20) NULL;
+END
+@@SPLIT@@
+-- Tagged engineers who have marked the current round "Reviewed" (comma list, reset on resubmission).
+IF COL_LENGTH('dbo.DccDocuments', 'ReviewedIds') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccDocuments ADD ReviewedIds NVARCHAR(200) NULL;
+END
+@@SPLIT@@
+-- The project's RE (Resident Engineer) — the default approver DC forwards to.
+IF COL_LENGTH('dbo.DccProjects', 'ReId') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccProjects ADD ReId VARCHAR(20) NULL;
+END
+@@SPLIT@@
+-- Saved signature image (Firebase Storage URL) stamped on approved documents.
+IF COL_LENGTH('dbo.DccEmployees', 'SignatureUrl') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccEmployees ADD SignatureUrl NVARCHAR(1000) NULL;
+END
+@@SPLIT@@
+IF NOT EXISTS (SELECT 1 FROM dbo.DccStatuses WHERE Id = 'Reviewed')
+  INSERT INTO dbo.DccStatuses (Id, Name, CssClass, ReviewCode, IsCompletedFlow, SortOrder) VALUES ('Reviewed', 'Reviewed', 's-review', 'NA', 0, 1);
+@@SPLIT@@
+IF NOT EXISTS (SELECT 1 FROM dbo.DccStatuses WHERE Id = 'With RE')
+  INSERT INTO dbo.DccStatuses (Id, Name, CssClass, ReviewCode, IsCompletedFlow, SortOrder) VALUES ('With RE', 'With RE', 's-review', 'NA', 0, 1);
+@@SPLIT@@
+IF NOT EXISTS (SELECT 1 FROM dbo.DccStatuses WHERE Id = 'Re-submitted')
+  INSERT INTO dbo.DccStatuses (Id, Name, CssClass, ReviewCode, IsCompletedFlow, SortOrder) VALUES ('Re-submitted', 'Re-submitted', 's-submitted', 'NA', 0, 0);
