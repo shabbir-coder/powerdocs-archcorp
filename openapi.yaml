@@ -846,7 +846,7 @@ paths:
       summary: Move a document through the site review workflow (Engineers → DC → RE → contractor)
       description: |
         Documents submitted after the workflow went live carry `step`; older documents don't, and
-        this endpoint returns 409 for them (they keep `/review`).
+        this endpoint returns 409 for them (they keep `/review`), except for `add-member`.
 
         | step | waiting on | actions |
         |---|---|---|
@@ -869,6 +869,10 @@ paths:
           - **Revise and Rejected:** step becomes `revise`; the contractor gets `revise` plus an email.
         - `send-to-contractor` (Admin): `to` (optional; defaults to the firm's contractors on the project), optional `remarks`. Issues a transmittal and emails it. Step becomes `sent`; contractors get `sent`.
         - `accept` (the document's contractor, or Admin on their behalf): optional `comment`. Step becomes `accepted`; DC and the RE get `accepted`.
+        - `add-member` (Admin): `person` (employee id) and `as` = `engineer` | `re`, optional `comment`. Adds one person to the document's team at **any step, and also on older documents without `step`** (no 409 for them).
+          - `engineer`: appended to `reviewers`; at `assign` or `dc` the step goes (back) to `engineers` so they review too. They get `review`.
+          - `re` (Admin/Reviewer only; not once the RE has approved): sets the document's RE, which `forward` then uses by default. At step `re` it is handed straight to the new RE (`approval`) and the previous RE gets `status`; otherwise the new RE gets `status`.
+          - 409 if the person already has that part on the document. A DC is project-level — add one with `POST /projects/{id}/team`.
 
         Every hand-over is saved as a notification and pushed (see the Notifications tag for kinds).
       parameters: [ $ref: '#/components/parameters/DocumentId' ]
@@ -880,7 +884,9 @@ paths:
               type: object
               required: [action]
               properties:
-                action: { type: string, enum: [assign, reviewed, forward, send-back, decide, send-to-contractor, accept] }
+                action: { type: string, enum: [assign, reviewed, forward, send-back, decide, send-to-contractor, accept, add-member] }
+                person: { type: string, description: add-member — employee id }
+                as: { type: string, enum: [engineer, re], description: add-member — the part they play on the document }
                 reviewers: { type: array, items: { type: string }, description: assign }
                 comment: { type: string, description: assign / reviewed / forward / send-back / accept }
                 re: { type: string, description: forward — RE employee id (default the project's RE) }
@@ -897,6 +903,7 @@ paths:
               reReturns: { summary: RE asks for revision, value: { action: decide, status: Revise and re-submit, narration: Address snags 1-4 } }
               sendToContractor: { summary: DC issues it, value: { action: send-to-contractor, remarks: Issued for construction } }
               accept: { summary: Contractor accepts, value: { action: accept } }
+              addEngineer: { summary: DC adds an engineer from the register's Team list, value: { action: add-member, as: engineer, person: e_pd36 } }
       responses:
         '200':
           description: Step done

@@ -24,11 +24,12 @@ const {
   bucket, uploadBuffer, deleteFile, createUploadSession, uploadSessionOffset, describeStoredFile,
 } = require('../config/firebase');
 const { getPerson } = require('../utils/person');
+const { actorRole } = require('../utils/access');
 const { sendMail } = require('../config/mailer');
 const { FORM_CODE, ADISC, stageOf, stageCodeFor, buildDocNo } = require('../utils/docNumbering');
 
 function normalizeRole(role) {
-  return role === 'Admin' ? 'Reviewer' : role;
+  return actorRole(role);
 }
 
 function sizeLabel(bytes) {
@@ -378,7 +379,9 @@ async function resubmit(req, res, next) {
       if (doc.step !== 'revise') {
         return res.status(409).json({ error: 'Only a document returned for revision can be re-submitted', step: doc.step });
       }
-      const allowed = req.user.role === 'Admin' || (req.user.role === 'Contractor' && (!req.user.firm || req.user.firm === doc.firm));
+      const allowed = req.user.role === 'Admin'
+        || (req.user.role === 'DC' && (await assignmentModel.canAccessProject(pool, doc.project, req.user.id, req.user.role)))
+        || (req.user.role === 'Contractor' && (!req.user.firm || req.user.firm === doc.firm));
       if (!allowed) return res.status(403).json({ error: 'Only the contractor (or DC on their behalf) can re-submit' });
     }
 
@@ -501,7 +504,7 @@ async function addMemberReview(req, res, next) {
 async function list(req, res, next) {
   try {
     const pool = await getPool();
-    const { items, pagination } = await documentModel.listFull(pool, req.query);
+    const { items, pagination } = await documentModel.listFull(pool, req.query, req.user);
     res.json(withPagination({ documents: items }, pagination));
   } catch (err) {
     next(err);

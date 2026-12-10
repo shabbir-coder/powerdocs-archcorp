@@ -1,6 +1,7 @@
 const { sql } = require('../config/db');
 const { bindInClause } = require('../utils/sql');
 const { Filters, parsePaging, parseSort, runList } = require('../utils/listQuery');
+const { documentScope } = require('../utils/access');
 
 function mapFile(r) {
   if (!r) return null;
@@ -144,7 +145,8 @@ const SORTS = {
 };
 
 // Filters run in SQL first, so files/threads/reviews are only loaded for the rows returned.
-async function listFull(pool, query) {
+// `viewer` (the signed-in user) limits the list to the documents they may see.
+async function listFull(pool, query, viewer) {
   const request = pool.request();
   const filters = new Filters(request, query)
     .search(['Ref', 'Title', 'DocNo'])
@@ -156,6 +158,8 @@ async function listFull(pool, query) {
     .inCsv('discipline', 'Disciplines').inCsv('reviewer', 'ReviewerIds')
     .dateRange('createdFrom', 'createdTo', 'Created').dateRange('updatedFrom', 'updatedTo', 'Updated')
     .flag('overdue', OVERDUE, `NOT ${OVERDUE}`);
+  const scope = viewer ? documentScope(filters, viewer) : null;
+  if (scope) filters.raw(scope);
   const { rows, pagination } = await runList(request, {
     select: DOC_COLUMNS, from: 'dbo.DccDocuments', filters,
     orderBy: parseSort(query, SORTS, { key: 'created', order: 'desc' }, 'Id'), paging: parsePaging(query),

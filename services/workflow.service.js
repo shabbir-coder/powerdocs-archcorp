@@ -1,6 +1,6 @@
 // Site review workflow (agreed with the site stakeholders, 2026-11):
 //
-//   assign     DC (Admin) tags the engineers      (only when submitted with nobody tagged)
+//   assign     DC tags the engineers                (only when submitted with nobody tagged)
 //   engineers  tagged engineers comment / mark snags, each clicks "Reviewed"
 //   dc         all engineers done -> DC checks, forwards to the RE (or sends back)
 //   re         RE decides: approve (signature stamped) / approve with comments
@@ -10,6 +10,7 @@
 //   sent       contractor accepts it
 //   accepted   done
 //
+// "DC" = an Admin, or a DC-role employee on the document's project team.
 // Every hand-over notifies the people who act next (saved + live + push), so no
 // step depends on someone happening to open the register. Documents created
 // before this existed have step = null and keep the old single-decision review.
@@ -27,6 +28,8 @@ const { decodeSignature, buildApprovedCopy } = require('./approvalStamp.service'
 const { uploadBuffer } = require('../config/firebase');
 const { sendMail } = require('../config/mailer');
 const { getPerson } = require('../utils/person');
+const assignmentModel = require('../models/assignment.model');
+const { RE_ROLES, actorRole } = require('../utils/access');
 const { genId } = require('../utils/id');
 
 const STEPS = ['assign', 'engineers', 'dc', 're', 'revise', 'approved', 'sent', 'accepted'];
@@ -45,7 +48,7 @@ function httpError(status, message, extra) {
 }
 
 function roleLabel(user) {
-  return user.role === 'Admin' ? 'Reviewer' : user.role;
+  return actorRole(user.role);
 }
 
 function sizeLabel(bytes) {
@@ -59,11 +62,11 @@ function docLabel(doc) {
 
 // ---- who to tell ----
 
-/** DC = Admins on the project team; every active Admin if the team has none. */
+/** DC = DCs and Admins on the project team; every active Admin if the team has none. */
 async function dcFor(pool, projectId) {
   const { recordset } = await pool.request().input('project', projectId)
     .query(`SELECT a.PersonId FROM dbo.DccProjectAssignments a
-            JOIN dbo.DccEmployees e ON e.Id = a.PersonId AND e.Role = 'Admin' AND e.IsActive = 1
+            JOIN dbo.DccEmployees e ON e.Id = a.PersonId AND e.Role IN ('Admin', 'DC') AND e.IsActive = 1
             WHERE a.ProjectId = @project`);
   const ids = recordset.map((r) => r.PersonId);
   return ids.length ? ids : employeeModel.listActiveAdmins(pool);
@@ -151,8 +154,14 @@ function requireStep(doc, ...steps) {
   }
 }
 
-function requireAdmin(user) {
-  if (user.role !== 'Admin') throw httpError(403, 'Only the Document Controller (Admin) can do this');
+/** True for an Admin, or a DC assigned to this document's project. */
+async function isDcFor(pool, user, doc) {
+  if (user.role === 'Admin') return true;
+  return user.role === 'DC' && assignmentModel.canAccessProject(pool, doc.project, user.id, user.role);
+}
+
+async function requireDc(pool, user, doc) {
+  if (!(await isDcFor(pool, user, doc))) throw httpError(403, "Only this project's Document Controller can do this");
 }
 
 function parsePeople(value) {
@@ -174,7 +183,7 @@ async function resolveRe(pool, doc, requested) {
   const reId = (typeof requested === 'string' && requested.trim()) || doc.re || project?.re;
   if (!reId) throw httpError(400, 'No RE set for this project — choose one (re) or set it in Project Master');
   const emp = await employeeModel.findActiveById(pool, reId);
-  if (!emp || !['Admin', 'Reviewer'].includes(emp.role)) throw httpError(400, `${reId} is not an active Admin/Reviewer`);
+  if (!emp || !RE_ROLES.includes(emp.role)) throw httpError(400, `${reId} is not an active Admin/DC/Reviewer`);
   return emp;
 }
 
@@ -201,7 +210,7 @@ async function loadSignature(pool, user, dataUrl, keep) {
 
 /** DC tags (or re-tags) the engineers. */
 async function assign(pool, user, doc, body) {
-  requireAdmin(user);
+  await requireDc(pool, user, doc);
   requireStep(doc, 'assign', 'engineers', 'dc');
   const reviewers = parsePeople(body.reviewers);
   await assertEngineers(pool, reviewers);
@@ -245,7 +254,7 @@ async function markReviewed(pool, user, doc, body) {
 
 /** DC forwards to the RE — from "dc", or early from "engineers". */
 async function forward(pool, user, doc, body) {
-  requireAdmin(user);
+  await requireDc(pool, user, doc);
   requireStep(doc, 'dc', 'engineers');
   const re = await resolveRe(pool, doc, body.re);
   await addThreadComment(pool, doc, user, body.comment);
@@ -259,7 +268,7 @@ async function forward(pool, user, doc, body) {
 
 /** DC sends it back to the engineers (from DC check, or pulled back from the RE). */
 async function sendBack(pool, user, doc, body) {
-  requireAdmin(user);
+  await requireDc(pool, user, doc);
   requireStep(doc, 'dc', 're');
   const comment = (body.comment || '').trim();
   if (!comment) throw httpError(400, 'comment (what the engineers should look at) is required');
@@ -329,7 +338,7 @@ async function decide(pool, user, doc, body) {
 
 /** DC issues the approved document to the contractor. */
 async function sendToContractor(pool, user, doc, body) {
-  requireAdmin(user);
+  await requireDc(pool, user, doc);
   requireStep(doc, 'approved');
   const to = parsePeople(body.to);
   const recipients = to.length ? to : await contractorsFor(pool, doc);
@@ -351,12 +360,12 @@ async function accept(pool, user, doc, body) {
   requireStep(doc, 'sent');
   if (user.role === 'Contractor') {
     if (user.firm && user.firm !== doc.firm) throw httpError(403, 'This document belongs to another contractor');
-  } else if (user.role !== 'Admin') {
+  } else if (!(await isDcFor(pool, user, doc))) {
     throw httpError(403, 'Only the contractor (or DC on their behalf) can accept');
   }
   await addThreadComment(pool, doc, user, body.comment);
   await documentModel.updateWorkflow(pool, doc.id, { step: 'accepted', flow: 'Completed', updated: new Date().toISOString() });
-  const onBehalf = user.role === 'Admin' ? ' (recorded by DC)' : '';
+  const onBehalf = user.role === 'Contractor' ? '' : ' (recorded by DC)';
   const h = await addHistory(pool, doc, user, 'Accepted by contractor', `${user.name} accepted ${doc.status}${onBehalf}`);
   await notify(pool, {
     to: [...(await dcFor(pool, doc.project)), doc.re].filter(Boolean), from: user.id, doc, kind: 'accepted',
@@ -365,12 +374,68 @@ async function accept(pool, user, doc, body) {
   return [h];
 }
 
+/** DC adds one person to a document's team, from the register's Team list.
+ *  Unlike assign, this works at any step and on documents that predate the
+ *  workflow (Step NULL), so the migrated PowerDocs documents can get an
+ *  engineer or an RE too. `as` is 'engineer' or 're'. A DC is project-level
+ *  (DCs/Admins on the project team), so it's added with POST /projects/{id}/team. */
+async function addMember(pool, user, doc, body) {
+  await requireDc(pool, user, doc);
+  const as = body.as;
+  const personId = typeof body.person === 'string' ? body.person.trim() : '';
+  if (!['engineer', 're'].includes(as)) throw httpError(400, "as must be 'engineer' or 're'");
+  if (!personId) throw httpError(400, 'person (an employee id) is required');
+  const emp = await employeeModel.findActiveById(pool, personId);
+  if (!emp) throw httpError(400, `Unknown or inactive employee ${personId}`);
+  const now = new Date().toISOString();
+
+  if (as === 'engineer') {
+    if (doc.reviewers.includes(personId)) throw httpError(409, `${emp.name} is already an engineer on this document`);
+    const reviewers = [...doc.reviewers, personId];
+    if (reviewers.join(',').length > REVIEWER_IDS_MAX) throw httpError(400, 'Too many engineers tagged on one document');
+    const fields = { reviewers, updated: now };
+    // Before the RE has it, a new engineer joins the review: an "all reviewed"
+    // document goes back to engineer review until they've marked it too.
+    if (doc.step === 'assign' || doc.step === 'dc') {
+      fields.step = 'engineers';
+      fields.status = doc.round > 1 ? 'Re-submitted' : 'Under Review';
+    }
+    await documentModel.updateWorkflow(pool, doc.id, fields);
+    await addThreadComment(pool, doc, user, body.comment);
+    const h = await addHistory(pool, doc, user, 'Engineer added', `${emp.name} added as engineer`);
+    await notify(pool, { to: [personId], from: user.id, doc, kind: 'review', text: `${user.name} added you to review ${docLabel(doc)} — ${doc.title}` });
+    return [h];
+  }
+
+  // as === 're'
+  if (!RE_ROLES.includes(emp.role)) throw httpError(400, `${emp.name} is not an Admin/DC/Reviewer and can't be the RE`);
+  if (['approved', 'sent', 'accepted'].includes(doc.step)) {
+    throw httpError(409, `The RE has already decided this document ("${STEP_LABELS[doc.step]}")`, { step: doc.step });
+  }
+  if (doc.re === personId) throw httpError(409, `${emp.name} is already the RE on this document`);
+  const previous = doc.re;
+  await documentModel.updateWorkflow(pool, doc.id, { re: personId, updated: now });
+  await addThreadComment(pool, doc, user, body.comment);
+  const h = await addHistory(pool, doc, user, 'RE assigned', `${emp.name} set as RE${previous ? ' (replacing the previous RE)' : ''}`);
+  if (doc.step === 're') {
+    // It's already waiting on the RE: hand it straight to the new one.
+    await notify(pool, { to: [personId], from: user.id, doc, kind: 'approval', text: `${user.name} sent ${docLabel(doc)} — ${doc.title} for your approval` });
+    if (previous) await notify(pool, { to: [previous], from: user.id, doc, kind: 'status', text: `${docLabel(doc)} was reassigned to ${emp.name} for approval` });
+  } else {
+    await notify(pool, { to: [personId], from: user.id, doc, kind: 'status', text: `${user.name} made you the RE for ${docLabel(doc)} — ${doc.title}` });
+  }
+  return [h];
+}
+
 const ACTIONS = {
   assign, reviewed: markReviewed, forward, 'send-back': sendBack, decide, 'send-to-contractor': sendToContractor, accept,
+  'add-member': addMember,
 };
 
 /** Runs one workflow action; returns { historyEntries, ...extra }. */
 async function act(pool, user, doc, action, body = {}) {
+  // add-member is the one action that also works on pre-workflow documents.
+  if (action === 'add-member') return { historyEntries: await addMember(pool, user, doc, body) };
   if (!doc.step) throw httpError(409, 'This document predates the site review workflow — use POST /documents/{id}/review');
   const fn = ACTIONS[action];
   if (!fn) throw httpError(400, `action must be one of: ${Object.keys(ACTIONS).join(', ')}`);

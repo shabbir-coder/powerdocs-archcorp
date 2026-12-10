@@ -1,4 +1,5 @@
 const { Filters, parsePaging, parseSort, runList, toList } = require('../utils/listQuery');
+const { projectScope } = require('../utils/access');
 
 function mapRow(r) {
   return {
@@ -28,13 +29,16 @@ async function getAll(pool) {
 
 const SORTS = { pid: 'Pid', name: 'Name', start: 'StartDate', status: 'Status', city: 'City', client: 'ClientId' };
 
-async function list(pool, query) {
+// `viewer` (the signed-in user) limits the list to the projects they may see.
+async function list(pool, query, viewer) {
   const request = pool.request();
   const filters = new Filters(request, query).raw('p.IsActive = 1')
     .search(['p.Pid', 'p.Name', 'p.City'])
     .in('status', 'p.Status').in('client', 'p.ClientId').in('city', 'p.City').in('workflow', 'p.Workflow')
     .in('accId', 'p.AccId').inCsv('discipline', 'p.Disciplines').inCsv('category', 'p.Categories')
     .dateRange('startFrom', 'startTo', 'p.StartDate');
+  const scope = viewer ? projectScope(filters, viewer, 'p.Id') : null;
+  if (scope) filters.raw(scope);
   const members = toList(query.member);
   if (members.length) {
     filters.raw(`EXISTS (SELECT 1 FROM dbo.DccProjectAssignments a WHERE a.ProjectId = p.Id

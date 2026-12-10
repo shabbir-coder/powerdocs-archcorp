@@ -1,4 +1,5 @@
 const projectModel = require('../models/project.model');
+const { actorRole } = require('../utils/access');
 const documentModel = require('../models/document.model');
 const historyModel = require('../models/history.model');
 const transmittalModel = require('../models/transmittal.model');
@@ -30,7 +31,7 @@ async function issue(pool, { projectId, sender, purpose, to, docs, remarks, mail
     if (!doc) continue;
     const entry = await historyModel.insert(pool, {
       id: genId('h'), doc: docId, project: doc.project, at: now, action: 'Transmitted',
-      actor: sender.id, role: sender.role === 'Admin' ? 'Reviewer' : sender.role, round: doc.round,
+      actor: sender.id, role: actorRole(sender.role), round: doc.round,
       comment: `${transmittal.number} — ${purpose}`,
     });
     historyEntries.push(entry);

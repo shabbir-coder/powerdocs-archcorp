@@ -5,6 +5,7 @@ const contractorModel = require('../models/contractor.model');
 const { comparePassword } = require('../utils/password');
 const { signSession, signRefresh, verifyRefresh } = require('../utils/jwt');
 const { verifyMicrosoftToken } = require('../utils/msVerify');
+const { STAFF_ROLES } = require('../utils/access');
 
 const DEV_BYPASS = process.env.AUTH_DEV_BYPASS === 'true';
 
@@ -26,9 +27,7 @@ function contractorToUser(contractor) {
   return toPublicUser(contractor.id, 'Contractor', contractor.name, contractor.email, { firm: contractor.firm, title: contractor.title });
 }
 
-const STAFF_ROLES = ['Admin', 'Reviewer'];
-
-// Returns the session user for a matching active Admin/Reviewer, else null.
+// Returns the session user for a matching active Admin/DC/Reviewer, else null.
 async function authenticateStaff(pool, email, password) {
   const employee = await employeeModel.findByEmail(pool, email);
   if (!employee || !STAFF_ROLES.includes(employee.role)) return null;
@@ -52,7 +51,7 @@ function readCredentials(req, res) {
   return { email: email.trim(), password };
 }
 
-// POST /auth/login/staff: Admin and Reviewer only (DccEmployees table).
+// POST /auth/login/staff: Admin, DC and Reviewer only (DccEmployees table).
 // Contractor accounts are never checked here.
 async function loginStaff(req, res, next) {
   try {
@@ -110,7 +109,7 @@ async function devOptions(req, res, next) {
     if (!DEV_BYPASS) return res.status(404).json({ error: 'Not found' });
     const pool = await getPool();
     const employees = await employeeModel.getAll(pool);
-    res.json({ employees: employees.filter((e) => ['Admin', 'Reviewer'].includes(e.role)).map((e) => ({ id: e.id, name: e.name, email: e.email, role: e.role, title: e.title })) });
+    res.json({ employees: employees.filter((e) => STAFF_ROLES.includes(e.role)).map((e) => ({ id: e.id, name: e.name, email: e.email, role: e.role, title: e.title })) });
   } catch (err) {
     next(err);
   }
@@ -123,7 +122,7 @@ async function loginDev(req, res, next) {
     if (!employeeId) return res.status(400).json({ error: 'employeeId is required' });
     const pool = await getPool();
     const employee = await employeeModel.getById(pool, employeeId);
-    if (!employee || !['Admin', 'Reviewer'].includes(employee.role)) return res.status(404).json({ error: 'Employee not found' });
+    if (!employee || !STAFF_ROLES.includes(employee.role)) return res.status(404).json({ error: 'Employee not found' });
     const user = toPublicUser(employee.id, employee.role, employee.name, employee.email, { disc: employee.disc, title: employee.title });
     res.json(issueSession(user));
   } catch (err) {
@@ -148,7 +147,7 @@ async function loginMicrosoft(req, res, next) {
 
     const pool = await getPool();
     const employee = await employeeModel.findByEmail(pool, email);
-    if (!employee || !['Admin', 'Reviewer'].includes(employee.role)) {
+    if (!employee || !STAFF_ROLES.includes(employee.role)) {
       return res.status(403).json({ error: `No Archcorp DCC staff account found for ${email}` });
     }
 

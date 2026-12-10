@@ -3,6 +3,7 @@ const projectModel = require('../models/project.model');
 const employeeModel = require('../models/employee.model');
 const { genId } = require('../utils/id');
 const { withPagination } = require('../utils/listQuery');
+const { RE_ROLES } = require('../utils/access');
 
 function validate(body) {
   const { pid, name, client, city, status, start } = body;
@@ -52,11 +53,11 @@ async function updateEnrichment(req, res, next) {
     const current = await projectModel.getById(pool, id);
     if (!current) return res.status(404).json({ error: 'Project not found' });
     const { workflow, disciplines, categories, numbering, numberingConfig, re } = req.body;
-    // RE = the project's approver in the site review workflow: an active Admin/Reviewer, or null to clear.
+    // RE = the project's approver in the site review workflow: an active Admin/DC/Reviewer, or null to clear.
     if (re !== undefined && re !== null && re !== '') {
       const emp = typeof re === 'string' ? await employeeModel.findActiveById(pool, re) : null;
-      if (!emp || !['Admin', 'Reviewer'].includes(emp.role)) {
-        return res.status(400).json({ error: 're must be an active Admin or Reviewer employee id' });
+      if (!emp || !RE_ROLES.includes(emp.role)) {
+        return res.status(400).json({ error: 're must be an active Admin, DC or Reviewer employee id' });
       }
     }
     const merged = {
@@ -89,7 +90,7 @@ async function remove(req, res, next) {
 async function list(req, res, next) {
   try {
     const pool = await getPool();
-    const { items, pagination } = await projectModel.list(pool, req.query);
+    const { items, pagination } = await projectModel.list(pool, req.query, req.user);
     res.json(withPagination({ projects: items }, pagination));
   } catch (err) {
     next(err);
