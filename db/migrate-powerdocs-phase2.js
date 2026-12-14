@@ -135,7 +135,7 @@ const fileTable = () => table('dbo.DccDocumentFiles', [
 
 async function migrateDocuments() {
   const legacy = await readLegacy();
-  const report = { inserted: {}, updated: {}, unchanged: {}, kept: {}, notes: {}, statusMap: {} };
+  const report = { inserted: {}, updated: {}, unchanged: {}, kept: {}, notes: {}, statusMap: {}, changedFields: {} };
   const bump = (bucket, key, n = 1) => { report[bucket][key] = (report[bucket][key] || 0) + n; };
 
   const pool = await getPool();
@@ -243,7 +243,9 @@ async function migrateDocuments() {
     const existingHistory = new Map((await q(`SELECT Id, Comment FROM dbo.DccDocumentHistory WHERE Id LIKE 'h[_]pd%' OR Id LIKE 'hm[_]pd%'`))
       .map((r) => [r.Id, r.Comment]));
     const existingRemarks = new Map((await q(`SELECT Id, Txt FROM dbo.DccDocumentThread WHERE Id LIKE 'th[_]pd%'`)).map((r) => [r.Id, r.Txt]));
-    const fileKey = (docId, kind, name, at) => `${docId}|${kind}|${name}|${at.toISOString()}`;
+    // Whole seconds: DCC stores UploadedAt without milliseconds, and files whose stored
+    // name has no timestamp fall back to the document's (millisecond) Updated time.
+    const fileKey = (docId, kind, name, at) => `${docId}|${kind}|${name}|${Math.round(+at / 1000)}`;
     const existingFiles = new Set((await q(`SELECT DocumentId, Kind, OriginalName, UploadedAt FROM dbo.DccDocumentFiles WHERE DocumentId LIKE 'd[_]pd%'`))
       .map((r) => fileKey(r.DocumentId, r.Kind, r.OriginalName, r.UploadedAt)));
 
@@ -321,11 +323,17 @@ async function migrateDocuments() {
       } else {
         const changed = Object.keys(row).filter((k) => {
           const a = existing[k], b = row[k];
-          return a instanceof Date ? a.getTime() !== b.getTime() : String(a ?? '') !== String(b ?? '');
+          // DCC stores whole seconds; PowerDocs has milliseconds — compare to the second.
+          if (a instanceof Date || b instanceof Date) return Math.round(+a / 1000) !== Math.round(+b / 1000);
+          return String(a ?? '') !== String(b ?? '');
         });
         if (changed.length) {
           updates.push(row);
           bump('updated', 'documents');
+          for (const k of changed) bump('changedFields', k);
+          if (process.env.PD_DEBUG && report.changedFields[changed[0]] <= 2) {
+            console.log(id, changed.map((k) => `${k}: ${JSON.stringify(existing[k])} → ${JSON.stringify(row[k])}`).join(' | '));
+          }
         } else bump('unchanged', 'documents');
       }
 
@@ -414,7 +422,7 @@ async function migrateDocuments() {
   console.log(`\nPowerDocs Phase 2 (documents) — ${LEGACY_DB} → ${process.env.DB_DATABASE} ${APPLY ? '(APPLIED)' : '(DRY RUN — rolled back)'}`);
   console.log(`Legacy: ${legacy.documents.length} documents, ${legacy.history.length} history rows`);
   console.log('Inserted:', report.inserted);
-  if (Object.keys(report.updated).length) console.log('Refreshed from PowerDocs:', report.updated);
+  if (Object.keys(report.updated).length) console.log('Refreshed from PowerDocs:', report.updated, '— fields that differ:', report.changedFields);
   if (Object.keys(report.unchanged).length) console.log('Unchanged:', report.unchanged);
   if (Object.keys(report.kept).length) console.log('Kept as edited in DCC:', report.kept);
   console.log('Status mapping (PowerDocs flow / doc status → DCC flow / status):');

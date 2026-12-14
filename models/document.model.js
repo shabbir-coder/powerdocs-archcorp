@@ -23,7 +23,53 @@ function mapRevisions(history, round, flow) {
   }));
 }
 
-function mapDocumentRow(r, files, thread, memberReviews, fileHistory) {
+// ---- document team (the Register's Team column) ----
+// Who is on a document:
+//   'Submitted by' - SubmittedBy
+//   'Engineer'     - each tagged engineer (ReviewerIds); reviewed = marked the current round reviewed
+//   'RE'           - the document's RE, else the project's RE
+//   'DC'           - the Admins/DCs on the project team (they get the DC hand-overs)
+// A person with several parts appears once, with every part in `roles`. Ids of
+// people who are no longer active (some migrated PowerDocs reviewers) are left out.
+// People, project REs and project DCs are small tables, so they're read once per
+// request, not per document.
+async function loadTeamDirectory(pool) {
+  const { recordsets } = await pool.request().query(`
+    SELECT Id, Name FROM dbo.DccEmployees WHERE IsActive = 1;
+    SELECT Id, Name FROM dbo.DccContractors WHERE IsActive = 1;
+    SELECT Id, ReId FROM dbo.DccProjects WHERE ReId IS NOT NULL;
+    SELECT a.ProjectId, a.PersonId FROM dbo.DccProjectAssignments a
+      JOIN dbo.DccEmployees e ON e.Id = a.PersonId AND e.IsActive = 1 AND e.Role IN ('Admin', 'DC')
+      WHERE a.PersonType = 'internal';`);
+  const [employees, contractors, projects, dcs] = recordsets;
+  const dcsByProject = new Map();
+  for (const r of dcs) (dcsByProject.get(r.ProjectId) || dcsByProject.set(r.ProjectId, []).get(r.ProjectId)).push(r.PersonId);
+  return {
+    names: new Map([...employees, ...contractors].map((p) => [p.Id, p.Name])),
+    projectRe: new Map(projects.map((p) => [p.Id, p.ReId])),
+    dcsByProject,
+  };
+}
+
+function buildTeam(r, dir) {
+  const members = new Map();
+  const add = (id, role, reviewed = false) => {
+    const name = id && dir.names.get(id);
+    if (!name) return;
+    const m = members.get(id) || { id, name, roles: [], reviewed: false };
+    if (!m.roles.includes(role)) m.roles.push(role);
+    m.reviewed = m.reviewed || reviewed;
+    members.set(id, m);
+  };
+  const reviewed = r.Step ? (r.ReviewedIds || '').split(',').filter(Boolean) : [];
+  add(r.SubmittedBy, 'Submitted by');
+  for (const id of r.ReviewerIds.split(',').filter(Boolean)) add(id, 'Engineer', reviewed.includes(id));
+  add(r.ReId || dir.projectRe.get(r.ProjectId), 'RE');
+  for (const id of dir.dcsByProject.get(r.ProjectId) || []) add(id, 'DC');
+  return [...members.values()];
+}
+
+function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir) {
   const docFiles = files[r.Id] || {};
   return {
     id: r.Id,
@@ -68,6 +114,7 @@ function mapDocumentRow(r, files, thread, memberReviews, fileHistory) {
     step: r.Step || undefined,
     re: r.ReId || undefined,
     reviewedBy: r.Step ? (r.ReviewedIds || '').split(',').filter(Boolean) : undefined,
+    team: teamDir ? buildTeam(r, teamDir) : [],
   };
 }
 
@@ -129,11 +176,12 @@ async function hydrate(pool, recordset) {
   const ids = recordset.map((r) => r.Id);
   const thread = require('./thread.model');
   const memberReview = require('./memberReview.model');
-  const [files, threadByDoc, memberReviewsByDoc, fileHistory] = await Promise.all([
+  const [files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir] = await Promise.all([
     byChunks(ids, (c) => getLatestFiles(pool, c)), byChunks(ids, (c) => thread.getForDocuments(pool, c)),
     byChunks(ids, (c) => memberReview.getForDocuments(pool, c)), byChunks(ids, (c) => getInFileHistory(pool, c)),
+    ids.length ? loadTeamDirectory(pool) : null,
   ]);
-  return recordset.map((r) => mapDocumentRow(r, files, threadByDoc, memberReviewsByDoc, fileHistory));
+  return recordset.map((r) => mapDocumentRow(r, files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir));
 }
 
 // Mirrors the client's overdue rule: In-Process and Math.round(days since Created) > DueDays.

@@ -57,8 +57,14 @@ async function run() {
 
   try {
     // ── Existing SB state (for idempotency + email collisions) ──
-    const sbEmployees = new Map((await q('SELECT Id, LOWER(LTRIM(RTRIM(Email))) AS e FROM dbo.DccEmployees')).map((r) => [r.e, r.Id]));
-    const sbContractors = new Map((await q('SELECT Id, LOWER(LTRIM(RTRIM(Email))) AS e FROM dbo.DccContractors')).map((r) => [r.e, r.Id]));
+    const empRows = await q('SELECT Id, LOWER(LTRIM(RTRIM(Email))) AS e FROM dbo.DccEmployees');
+    const conRows = await q('SELECT Id, LOWER(LTRIM(RTRIM(Email))) AS e FROM dbo.DccContractors');
+    const sbEmployees = new Map(empRows.map((r) => [r.e, r.Id]));
+    const sbContractors = new Map(conRows.map((r) => [r.e, r.Id]));
+    // Already-migrated ids: matched first, so a person whose email was since corrected
+    // on either side isn't inserted twice (and their DCC row is still left untouched).
+    const sbEmployeeIds = new Set(empRows.map((r) => r.Id));
+    const sbContractorIds = new Set(conRows.map((r) => r.Id));
     const sbFirms = await q('SELECT Id, Name, Code FROM dbo.DccFirms');
     const firmByName = new Map(sbFirms.map((f) => [normName(f.Name), f.Id]));
     const takenCodes = new Set(sbFirms.map((f) => f.Code));
@@ -75,6 +81,7 @@ async function run() {
     for (const u of legacy.employees) {
       const email = normEmail(u.U_Email_ID);
       if (SKIP_USER_IDS.includes(Number(u.U_id))) { report.skipped.push(`employee ${u.U_id} (${u.Full_Name}): shared admin account`); continue; }
+      if (sbEmployeeIds.has(ids.employee(u.U_id))) { empMap.set(String(u.U_id), ids.employee(u.U_id)); bump('existing', 'employees'); continue; }
       if (!email || !u.Full_Name) { report.skipped.push(`employee ${u.U_id}: missing name or email`); continue; }
       if (sbContractors.has(email)) { report.skipped.push(`employee ${u.U_id} (${email}): email already used by contractor ${sbContractors.get(email)}`); continue; }
       if (sbEmployees.has(email)) { empMap.set(String(u.U_id), sbEmployees.get(email)); bump('existing', 'employees'); continue; }
@@ -90,6 +97,7 @@ async function run() {
     for (const c of legacy.contractors) {
       const email = normEmail(c.email);
       const name = `${(c.first_name || '').trim()} ${(c.last_name || '').trim()}`.trim();
+      if (sbContractorIds.has(ids.contractor(c.id))) { conMap.set(String(c.id), ids.contractor(c.id)); bump('existing', 'contractors'); continue; }
       if (!email || !name) { report.skipped.push(`contractor ${c.id}: missing name or email`); continue; }
       if (!c.representing_firm || !c.representing_firm.trim()) { report.skipped.push(`contractor ${c.id} (${email}): no representing firm`); continue; }
       if (sbEmployees.has(email)) { report.skipped.push(`contractor ${c.id} (${email}): email already used by employee ${sbEmployees.get(email)}`); continue; }

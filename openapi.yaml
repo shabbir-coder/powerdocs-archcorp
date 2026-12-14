@@ -3245,6 +3245,22 @@ components:
           description: Site review workflow step (see POST /documents/{id}/workflow). Absent on documents that predate the workflow.
         re: { type: string, description: RE (approver) the document was forwarded to }
         reviewedBy: { type: array, items: { type: string }, description: Tagged engineers who marked the current round reviewed }
+        team:
+          type: array
+          description: >-
+            Everyone on the document, worked out by the server: the submitter, tagged engineers, the RE (the
+            document's, else the project's) and the project's DCs (Admins/DCs on the project team). A person
+            appears once with every part they play. Inactive people are left out. Changes when the project
+            team or the project RE changes, so re-read documents after those.
+          items:
+            type: object
+            properties:
+              id: { type: string, description: Employee or contractor id }
+              name: { type: string }
+              roles:
+                type: array
+                items: { type: string, enum: [Submitted by, Engineer, RE, DC] }
+              reviewed: { type: boolean, description: A tagged engineer who marked the current round reviewed }
 
     Client:
       type: object
