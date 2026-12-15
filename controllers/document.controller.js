@@ -441,6 +441,69 @@ async function resubmit(req, res, next) {
   }
 }
 
+// Who may swap a document's file for an edited copy: the people on the document
+// (submitter, tagged engineers, RE), its contractor firm, and Admin / the project's DC.
+async function canReplaceFile(pool, user, doc) {
+  if (user.role === 'Admin') return true;
+  if (user.role === 'Contractor') return doc.submittedBy === user.id || (!!user.firm && user.firm === doc.firm);
+  if (doc.submittedBy === user.id || doc.reviewers.includes(user.id) || doc.re === user.id) return true;
+  return user.role === 'DC' && assignmentModel.canAccessProject(pool, doc.project, user.id, user.role);
+}
+
+// POST /documents/:id/file — replaces the current file with an edited copy that
+// was changed outside DCC (downloaded, shared, edited, sent back offline).
+// Unlike resubmit, nothing moves: status, flow, step, round and Updated stay as
+// they are. The new file is a new row for the same round, so it becomes the
+// current file and the old one is kept. One "File replaced" history entry
+// records the swap. `kind` 'in' (default) is the submitted file; 'out' is the
+// reviewed/signed copy, and only if the current round has one.
+async function replaceFile(req, res, next) {
+  try {
+    const pool = await getPool();
+    const { id } = req.params;
+    const doc = await documentModel.getByIdFull(pool, id);
+    if (!doc) return res.status(404).json({ error: 'Document not found' });
+    if (!(await canReplaceFile(pool, req.user, doc))) {
+      return res.status(403).json({ error: 'Only the document team, its contractor, or the DC can replace its file' });
+    }
+    const kind = req.body?.kind || 'in';
+    if (!['in', 'out'].includes(kind)) return res.status(400).json({ error: "kind must be 'in' or 'out'" });
+    const current = kind === 'out' ? doc.outFile : doc.inFile;
+    if (kind === 'out' && !current) return res.status(409).json({ error: 'This document has no reviewed copy to replace' });
+
+    let stored;
+    let originalName;
+    if (req.body?.storagePath) {
+      const direct = await resolveStoredUpload(req, req.body.storagePath);
+      if (direct.error) return res.status(400).json({ error: direct.error });
+      originalName = safeFileName(req.body.fileName || direct.name);
+      stored = { url: direct.url, size: direct.size };
+    } else if (req.file) {
+      originalName = req.file.originalname;
+      stored = await storeUploadedFile(id, kind, doc.round, req.file);
+    } else {
+      return res.status(400).json({ error: 'The edited file is required (file or storagePath)' });
+    }
+
+    const now = new Date().toISOString();
+    await documentModel.insertFile(pool, {
+      documentId: id, kind, originalName, storedName: stored.url, version: doc.round, sizeLabel: stored.size, uploadedAt: now,
+    });
+    const note = String(req.body?.note || '').trim().slice(0, 500);
+    const what = kind === 'out' ? 'Reviewed copy' : 'Document file';
+    const historyEntry = await historyModel.insert(pool, {
+      id: genId('h'), doc: id, project: doc.project, at: now, action: 'File replaced', actor: req.user.id,
+      role: normalizeRole(req.user.role), round: doc.round,
+      comment: `${what} re-uploaded by ${req.user.name}: ${current?.name || 'no file'} → ${originalName}${note ? ` — ${note}` : ''}`,
+    });
+
+    const document = await documentModel.getByIdFull(pool, id);
+    res.json({ document, historyEntries: [historyEntry] });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // POST /documents/:id/workflow — one step of the site review workflow
 // (services/workflow.service.js holds the rules for each action).
 async function workflowAction(req, res, next) {
@@ -697,5 +760,5 @@ async function removeDocument(req, res, next) {
 module.exports = {
   list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit, workflowAction,
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
-  createUploadSession: createUploadSessionHandler, uploadStatus: uploadStatusHandler, removeDocument,
+  createUploadSession: createUploadSessionHandler, uploadStatus: uploadStatusHandler, removeDocument, replaceFile,
 };

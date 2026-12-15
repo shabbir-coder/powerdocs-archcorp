@@ -375,7 +375,9 @@ async function migrateDocuments() {
       const inPaths = splitList(d.contractor_documents);
       const outPaths = splitList(d.archcorp_documents);
       if (!inPaths.length) bump('notes', 'no submitted file in PowerDocs');
-      for (const [kind, paths] of [['in', inPaths], ['out', outPaths]]) {
+      // A document worked on in DCC keeps its files too: a newer PowerDocs file would
+      // otherwise become the current one over a file re-uploaded in DCC.
+      for (const [kind, paths] of isTouched ? [] : [['in', inPaths], ['out', outPaths]]) {
         for (const p of paths) {
           const parsed = parseStoredPath(p);
           const original = String((kind === 'in' && d.filename) || parsed.original).slice(0, 300);

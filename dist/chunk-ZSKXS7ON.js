@@ -1,0 +1,1 @@
+import{Y as e}from"./chunk-7IWAGE37.js";import{Y as o}from"./chunk-ABNTC3BF.js";import"./chunk-LPZOLBLF.js";var t=()=>o(e).loadEmails();var p=[{path:"",loadComponent:()=>import("./chunk-A5PSUHA4.js").then(m=>m.AdminPageComponent),resolve:{emails:t},data:{title:"Admin & Intake",navId:"admin"}}];export{p as ADMIN_ROUTES};

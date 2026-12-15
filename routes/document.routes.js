@@ -3,7 +3,7 @@ const { upload } = require('../middleware/upload');
 const {
   list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit, workflowAction,
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
-  createUploadSession, uploadStatus, removeDocument,
+  createUploadSession, uploadStatus, removeDocument, replaceFile,
 } = require('../controllers/document.controller');
 const { requireRole } = require('../middleware/auth');
 
@@ -16,6 +16,7 @@ router.post('/documents/uploads', createUploadSession);
 router.post('/documents/uploads/status', uploadStatus);
 router.post('/documents', upload.single('file'), createDocument);
 router.get('/documents/:id/file', proxyFile);
+router.post('/documents/:id/file', upload.single('file'), replaceFile);
 router.delete('/documents/:id', requireRole('Admin'), removeDocument);
 router.post('/documents/:id/comments', addComment);
 router.post('/documents/:id/replies', addReply);

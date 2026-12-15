@@ -658,6 +658,56 @@ paths:
               schema: { type: string, format: binary }
         '404': { $ref: '#/components/responses/NotFound' }
         '502': { description: Could not fetch source file from storage }
+    post:
+      tags: [Documents]
+      summary: Replace the current file with an edited copy (status unchanged)
+      description: |
+        For a file that was downloaded, shared and edited outside DCC, then sent back offline.
+        Send the edited file as multipart `file` (up to 50 MB), or upload it first with
+        `POST /documents/uploads` (up to 1 GB) and send `storagePath` + `fileName` as JSON.
+
+        Nothing else changes: status, flow, workflow step, round and `updated` stay as they are,
+        and no one is notified. The edited file becomes the round's current file (`inFile`, or
+        `outFile` with `kind: out`); the previous file is kept in storage. One `File replaced`
+        history entry records who swapped which file for which.
+
+        Allowed for: Admin, a DC on the project, the submitter, the tagged engineers, the RE, and
+        the document's contractor firm.
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+                kind: { type: string, enum: [in, out], default: in, description: "in = submitted file, out = reviewed/signed copy" }
+                note: { type: string, maxLength: 500, description: Why it was replaced; added to the history entry }
+          application/json:
+            schema:
+              type: object
+              properties:
+                storagePath: { type: string, description: From POST /documents/uploads }
+                fileName: { type: string }
+                kind: { type: string, enum: [in, out], default: in }
+                note: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  document: { $ref: '#/components/schemas/Document' }
+                  historyEntries:
+                    type: array
+                    items: { $ref: '#/components/schemas/HistoryEntry' }
+        '400': { description: File missing, invalid storagePath, or invalid kind }
+        '403': { description: Not on the document team, its contractor, or the project's DC }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: "kind: out, but the current round has no reviewed copy" }
 
   /documents/{id}:
     delete:

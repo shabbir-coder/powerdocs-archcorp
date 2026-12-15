@@ -124,7 +124,7 @@ async function getLatestFiles(pool, docIds) {
   const inClause = bindInClause(request, 'doc', docIds);
   const { recordset } = await request.query(
     `SELECT DocumentId, Kind, OriginalName, StoredName, Version, SizeLabel, UploadedAt FROM (
-       SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt DESC) AS rn
+       SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn
        FROM dbo.DccDocumentFiles f
        JOIN dbo.DccDocuments d ON d.Id = f.DocumentId AND f.Version = d.Round
        WHERE f.DocumentId IN (${inClause})
@@ -142,9 +142,14 @@ async function getInFileHistory(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
   const inClause = bindInClause(request, 'doc', docIds);
+  // One row per revision: a file re-uploaded via POST /documents/:id/file adds a
+  // newer row for the same round, and the newest is that round's file.
   const { recordset } = await request.query(
-    `SELECT DocumentId, Version, OriginalName, UploadedAt FROM dbo.DccDocumentFiles
-     WHERE Kind = 'in' AND DocumentId IN (${inClause})
+    `SELECT DocumentId, Version, OriginalName, UploadedAt FROM (
+       SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Version ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn
+       FROM dbo.DccDocumentFiles f
+       WHERE f.Kind = 'in' AND f.DocumentId IN (${inClause})
+     ) x WHERE rn = 1
      ORDER BY DocumentId, Version ASC`
   );
   const byDoc = {};
