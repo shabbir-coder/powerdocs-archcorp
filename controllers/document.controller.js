@@ -27,6 +27,7 @@ const { getPerson } = require('../utils/person');
 const { actorRole } = require('../utils/access');
 const { sendMail } = require('../config/mailer');
 const { FORM_CODE, ADISC, stageOf, stageCodeFor, buildDocNo } = require('../utils/docNumbering');
+const { listZip, sendZipEntry, isZipName, ZipError } = require('../utils/zip');
 
 function normalizeRole(role) {
   return actorRole(role);
@@ -454,9 +455,11 @@ async function canReplaceFile(pool, user, doc) {
 // was changed outside DCC (downloaded, shared, edited, sent back offline).
 // Unlike resubmit, nothing moves: status, flow, step, round and Updated stay as
 // they are. The new file is a new row for the same round, so it becomes the
-// current file and the old one is kept. One "File replaced" history entry
-// records the swap. `kind` 'in' (default) is the submitted file; 'out' is the
-// reviewed/signed copy, and only if the current round has one.
+// current file and the old one is kept (GET /documents/:id/files lists it).
+// One "File replaced" history entry records the swap. `kind` 'in' (default) is
+// the submitted file; 'out' is the reviewed/signed copy, and only if the
+// current round has one. The file is an upload (storagePath or multipart
+// `file`), or `fileId`: an earlier file of this document to restore.
 async function replaceFile(req, res, next) {
   try {
     const pool = await getPool();
@@ -466,14 +469,22 @@ async function replaceFile(req, res, next) {
     if (!(await canReplaceFile(pool, req.user, doc))) {
       return res.status(403).json({ error: 'Only the document team, its contractor, or the DC can replace its file' });
     }
-    const kind = req.body?.kind || 'in';
+    const restoreFrom = req.body?.fileId != null && req.body.fileId !== '' ? await documentModel.getFile(pool, id, req.body.fileId) : null;
+    if (req.body?.fileId != null && req.body.fileId !== '' && !restoreFrom) return res.status(400).json({ error: 'fileId is not a file of this document' });
+    const kind = req.body?.kind || restoreFrom?.kind || 'in';
     if (!['in', 'out'].includes(kind)) return res.status(400).json({ error: "kind must be 'in' or 'out'" });
     const current = kind === 'out' ? doc.outFile : doc.inFile;
     if (kind === 'out' && !current) return res.status(409).json({ error: 'This document has no reviewed copy to replace' });
+    if (restoreFrom && restoreFrom.kind !== kind) return res.status(400).json({ error: 'fileId is not a file of that kind' });
+    if (restoreFrom && restoreFrom.url === current?.url) return res.status(409).json({ error: 'That file is already the current one' });
 
     let stored;
     let originalName;
-    if (req.body?.storagePath) {
+    if (restoreFrom) {
+      // Same stored object, new row: the restored copy becomes current again.
+      originalName = restoreFrom.name;
+      stored = { url: restoreFrom.url, size: restoreFrom.size };
+    } else if (req.body?.storagePath) {
       const direct = await resolveStoredUpload(req, req.body.storagePath);
       if (direct.error) return res.status(400).json({ error: direct.error });
       originalName = safeFileName(req.body.fileName || direct.name);
@@ -494,7 +505,9 @@ async function replaceFile(req, res, next) {
     const historyEntry = await historyModel.insert(pool, {
       id: genId('h'), doc: id, project: doc.project, at: now, action: 'File replaced', actor: req.user.id,
       role: normalizeRole(req.user.role), round: doc.round,
-      comment: `${what} re-uploaded by ${req.user.name}: ${current?.name || 'no file'} → ${originalName}${note ? ` — ${note}` : ''}`,
+      comment: restoreFrom
+        ? `${what} restored by ${req.user.name}: ${current?.name || 'no file'} → ${originalName} (copy of R${restoreFrom.rev}, uploaded ${restoreFrom.uploadedAt.slice(0, 10)})${note ? ` — ${note}` : ''}`
+        : `${what} re-uploaded by ${req.user.name}: ${current?.name || 'no file'} → ${originalName}${note ? ` — ${note}` : ''}`,
     });
 
     const document = await documentModel.getByIdFull(pool, id);
@@ -678,15 +691,44 @@ async function followUp(req, res, next) {
 // Firebase Storage doesn't send CORS headers for browser-side fetch(), so the
 // markup export (which needs the raw PDF bytes to burn annotations onto it)
 // fetches the file server-side here instead, where CORS doesn't apply.
+// The file a GET /documents/:id/file* request names: `fileId` (any file of the
+// document, current or earlier — see GET /documents/:id/files), else the
+// current file of `which` ('in' default, 'out' the reviewed copy).
+// Answers 404/403 itself and returns null when there is nothing to serve.
+async function requestedFile(pool, req, res) {
+  const { id } = req.params;
+  const doc = await documentModel.getByIdFull(pool, id);
+  if (!doc) return void res.status(404).json({ error: 'Document not found' });
+  if (!(await documentModel.isVisible(pool, id, req.user))) return void res.status(403).json({ error: 'You do not have access to this document' });
+  if (req.query.fileId) {
+    const file = await documentModel.getFile(pool, id, req.query.fileId);
+    if (!file?.url) return void res.status(404).json({ error: 'File not found on this document' });
+    return file;
+  }
+  const file = req.query.which === 'out' ? doc.outFile : doc.inFile;
+  if (!file?.url) return void res.status(404).json({ error: 'File not available' });
+  return file;
+}
+
+function sendZipError(err, res, next) {
+  if (!(err instanceof ZipError)) return next(err);
+  if (res.headersSent) return res.destroy();
+  res.status(err.status).json({ error: err.message });
+}
+
+// GET /documents/:id/file — the file's bytes, through this API (no CORS on the
+// file hosts). With `entry`, the file is a zip and only that file inside it is
+// sent, as a download.
 async function proxyFile(req, res, next) {
   try {
     const pool = await getPool();
-    const { id } = req.params;
-    const which = req.query.which === 'out' ? 'out' : 'in';
-    const doc = await documentModel.getByIdFull(pool, id);
-    if (!doc) return res.status(404).json({ error: 'Document not found' });
-    const file = which === 'out' ? doc.outFile : doc.inFile;
-    if (!file?.url) return res.status(404).json({ error: 'File not available' });
+    const file = await requestedFile(pool, req, res);
+    if (!file) return;
+
+    if (req.query.entry) {
+      if (!isZipName(file.name)) return res.status(400).json({ error: 'This file is not a zip archive' });
+      return await sendZipEntry(file.url, String(req.query.entry), res);
+    }
 
     const upstream = await fetch(file.url);
     if (!upstream.ok || !upstream.body) return res.status(502).json({ error: 'Could not fetch source file' });
@@ -696,9 +738,39 @@ async function proxyFile(req, res, next) {
     // Streamed through, never buffered — files can now be up to 1 GB.
     await pipeline(Readable.fromWeb(upstream.body), res);
   } catch (err) {
+    if (err instanceof ZipError) return sendZipError(err, res, next);
     // Mid-stream failure (often just the viewer closing the tab): the headers
     // are gone, so the JSON error handler can't answer — just end the socket.
     if (res.headersSent) return res.destroy();
+    next(err);
+  }
+}
+
+// GET /documents/:id/file/entries — what is inside a zip file (same file
+// selection as GET /documents/:id/file). Read from the end of the archive only.
+async function zipEntries(req, res, next) {
+  try {
+    const pool = await getPool();
+    const file = await requestedFile(pool, req, res);
+    if (!file) return;
+    if (!isZipName(file.name)) return res.status(400).json({ error: 'This file is not a zip archive' });
+    const listing = await listZip(file.url);
+    res.json({ file: { id: file.id ?? null, name: file.name, size: listing.size }, truncated: listing.truncated, entries: listing.entries });
+  } catch (err) {
+    sendZipError(err, res, next);
+  }
+}
+
+// GET /documents/:id/files — every file this document has had, newest first,
+// with the copies replaced by POST /documents/:id/file still downloadable.
+async function listFiles(req, res, next) {
+  try {
+    const pool = await getPool();
+    const { id } = req.params;
+    if (!(await documentModel.getByIdFull(pool, id))) return res.status(404).json({ error: 'Document not found' });
+    if (!(await documentModel.isVisible(pool, id, req.user))) return res.status(403).json({ error: 'You do not have access to this document' });
+    res.json({ files: await documentModel.listFiles(pool, id) });
+  } catch (err) {
     next(err);
   }
 }
@@ -760,5 +832,5 @@ async function removeDocument(req, res, next) {
 module.exports = {
   list, listHistory, createDocument, addComment, addReply, toggleThread, review, resubmit, workflowAction,
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
-  createUploadSession: createUploadSessionHandler, uploadStatus: uploadStatusHandler, removeDocument, replaceFile,
+  createUploadSession: createUploadSessionHandler, uploadStatus: uploadStatusHandler, removeDocument, replaceFile, zipEntries, listFiles,
 };

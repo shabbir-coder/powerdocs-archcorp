@@ -1,0 +1,1 @@
+import{Y as o}from"./chunk-3N4AK3GA.js";import{Y as e}from"./chunk-UJW3EMTF.js";import"./chunk-LPZOLBLF.js";var r=()=>e(o).ensureDocumentsLoaded();var v=[{path:"",loadComponent:()=>import("./chunk-FIJTILZO.js").then(t=>t.ArchivePageComponent),resolve:{docs:r},data:{title:"Archive & Storage",navId:"archive"}}];export{v as ARCHIVE_ROUTES};

@@ -159,6 +159,60 @@ async function getInFileHistory(pool, docIds) {
   return byDoc;
 }
 
+// Every file stored for one document, newest first — including the copies a
+// replace (POST /documents/:id/file) superseded, which are never deleted.
+//   current  - the file the document shows now (newest of its kind in the current round)
+//   replaces - for a re-upload within a round, the id of the file it took over from
+// A 'File replaced' history entry's `at` equals the new file's uploadedAt.
+async function listFiles(pool, docId) {
+  const { recordset } = await pool.request().input('id', docId).query(
+    `SELECT f.Id, f.Kind, f.OriginalName, f.StoredName, f.Version, f.SizeLabel, f.UploadedAt, d.Round
+     FROM dbo.DccDocumentFiles f JOIN dbo.DccDocuments d ON d.Id = f.DocumentId
+     WHERE f.DocumentId = @id
+     ORDER BY f.UploadedAt DESC, f.Id DESC`
+  );
+  const files = recordset.map((r) => ({
+    id: r.Id, kind: r.Kind, rev: r.Version, name: r.OriginalName, size: r.SizeLabel, url: r.StoredName,
+    uploadedAt: r.UploadedAt.toISOString(), current: false, replaces: null,
+  }));
+  const seenCurrent = new Set();
+  const previousInRound = new Map();
+  // Oldest first, so each file's predecessor in its round is the one seen last.
+  for (let i = files.length - 1; i >= 0; i--) {
+    const f = files[i];
+    const key = `${f.kind}|${f.rev}`;
+    if (previousInRound.has(key)) f.replaces = previousInRound.get(key);
+    previousInRound.set(key, f.id);
+  }
+  for (const f of files) {
+    if (f.rev === recordset[0].Round && !seenCurrent.has(f.kind)) {
+      f.current = true;
+      seenCurrent.add(f.kind);
+    }
+  }
+  return files;
+}
+
+async function getFile(pool, docId, fileId) {
+  const id = Number(fileId);
+  if (!Number.isInteger(id)) return null;
+  const { recordset } = await pool.request().input('doc', docId).input('id', id).query(
+    `SELECT Id, Kind, OriginalName, StoredName, Version, SizeLabel, UploadedAt FROM dbo.DccDocumentFiles
+     WHERE DocumentId = @doc AND Id = @id`
+  );
+  const r = recordset[0];
+  return r ? { id: r.Id, kind: r.Kind, rev: r.Version, name: r.OriginalName, size: r.SizeLabel, url: r.StoredName, uploadedAt: r.UploadedAt.toISOString() } : null;
+}
+
+/** Whether `user` may open this document — the same rule as the register list (documentScope). */
+async function isVisible(pool, docId, user) {
+  const request = pool.request();
+  const scope = documentScope(new Filters(request, {}), user);
+  request.input('docId', docId);
+  const { recordset } = await request.query(`SELECT 1 AS ok FROM dbo.DccDocuments WHERE Id = @docId${scope ? ` AND ${scope}` : ''}`);
+  return recordset.length > 0;
+}
+
 const DOC_COLUMNS = `Id, Ref, ProjectId, Type, Title, Disciplines, FirmId, SubmittedBy, ReviewerIds, Status, Flow,
   Priority, Round, Category, DueDays, Created, Updated, Storage, Activity, LeadDays, Material, Qty, Mode,
   DocNo, Originator, Functional, Spatial, Form, DiscCode, StageCode, Stage, ReasonForIssue, CreatedByOrg,
@@ -331,6 +385,6 @@ async function remove(pool, id) {
 }
 
 module.exports = {
-  mapDocumentRow, listFull, getByIdFull, insert, insertFile, updateReview, resubmit, touchUpdated, countForProject, setMode,
+  mapDocumentRow, listFull, getByIdFull, insert, insertFile, listFiles, getFile, isVisible, updateReview, resubmit, touchUpdated, countForProject, setMode,
   updateWorkflow, remove,
 };

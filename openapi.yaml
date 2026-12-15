@@ -641,23 +641,103 @@ paths:
                   expired: { type: boolean }
         '400': { $ref: '#/components/responses/BadRequest' }
 
+  /documents/{id}/files:
+    get:
+      tags: [Documents]
+      summary: Every file the document has had, newest first
+      description: |
+        Includes the copies a replace (`POST /documents/{id}/file`) or a workflow re-export
+        superseded — they are never deleted, so a file changed by mistake can be downloaded or
+        restored. A `File replaced` history entry's `at` equals the new file's `uploadedAt`;
+        that file's `replaces` is the id of the file it took over from.
+        Same access rule as the document list.
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files:
+                    type: array
+                    items: { $ref: '#/components/schemas/DocumentFileVersion' }
+        '403': { description: The user cannot see this document }
+        '404': { $ref: '#/components/responses/NotFound' }
   /documents/{id}/file:
     get:
       tags: [Documents]
-      summary: Proxy-download a document's stored file (in or out)
+      summary: Download a document's file through the API, or one file inside a zip
+      description: |
+        Without `fileId`, the current file of `which`. With `entry`, the file must be a `.zip` and
+        only that file inside it is sent (as an attachment) — paths come from
+        `GET /documents/{id}/file/entries`. Same access rule as the document list.
       parameters:
         - $ref: '#/components/parameters/DocumentId'
         - name: which
           in: query
           schema: { type: string, enum: [in, out], default: in }
+        - name: fileId
+          in: query
+          description: A specific file (current or earlier) from GET /documents/{id}/files
+          schema: { type: integer }
+        - name: entry
+          in: query
+          description: Path of a file inside the zip, e.g. "Drawings/A-101.pdf"
+          schema: { type: string }
       responses:
         '200':
-          description: File bytes (Content-Type mirrors the stored file)
+          description: File bytes (Content-Type mirrors the stored file; application/octet-stream for a zip entry)
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
-        '404': { $ref: '#/components/responses/NotFound' }
+        '400': { description: "`entry` given but the file is not a zip" }
+        '403': { description: The user cannot see this document }
+        '404': { description: Document, file or zip entry not found }
+        '415': { description: The zip entry is password-protected or uses an unsupported compression method — download the whole zip }
+        '422': { description: The file is not a readable zip archive }
         '502': { description: Could not fetch source file from storage }
+  /documents/{id}/file/entries:
+    get:
+      tags: [Documents]
+      summary: List the files inside a zip document file
+      description: |
+        Reads only the end of the archive (its directory), so even a large zip lists quickly.
+        Picks the file like `GET /documents/{id}/file` (`which` / `fileId`). Download one entry with
+        `GET /documents/{id}/file?entry=<path>`. OS clutter (__MACOSX, .DS_Store, Thumbs.db) is left out.
+      parameters:
+        - $ref: '#/components/parameters/DocumentId'
+        - name: which
+          in: query
+          schema: { type: string, enum: [in, out], default: in }
+        - name: fileId
+          in: query
+          schema: { type: integer }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  file:
+                    type: object
+                    properties:
+                      id: { type: integer, nullable: true }
+                      name: { type: string }
+                      size: { type: integer, description: Zip size in bytes }
+                  truncated: { type: boolean, description: More than 50,000 entries — only the first are listed }
+                  entries:
+                    type: array
+                    items: { $ref: '#/components/schemas/ZipEntry' }
+        '400': { description: The file is not a zip }
+        '403': { description: The user cannot see this document }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { description: The zip directory is too large to list }
+        '422': { description: The file is not a readable zip archive }
+        '502': { description: Could not read the file from storage }
     post:
       tags: [Documents]
       summary: Replace the current file with an edited copy (status unchanged)
@@ -665,6 +745,8 @@ paths:
         For a file that was downloaded, shared and edited outside DCC, then sent back offline.
         Send the edited file as multipart `file` (up to 50 MB), or upload it first with
         `POST /documents/uploads` (up to 1 GB) and send `storagePath` + `fileName` as JSON.
+        To undo a replace, send `fileId` (from `GET /documents/{id}/files`) instead: that earlier
+        file becomes current again (its kind is used unless `kind` is given and matches).
 
         Nothing else changes: status, flow, workflow step, round and `updated` stay as they are,
         and no one is notified. The edited file becomes the round's current file (`inFile`, or
@@ -690,6 +772,7 @@ paths:
               properties:
                 storagePath: { type: string, description: From POST /documents/uploads }
                 fileName: { type: string }
+                fileId: { type: integer, description: Restore this earlier file of the document instead of uploading one }
                 kind: { type: string, enum: [in, out], default: in }
                 note: { type: string, maxLength: 500 }
       responses:
@@ -704,10 +787,10 @@ paths:
                   historyEntries:
                     type: array
                     items: { $ref: '#/components/schemas/HistoryEntry' }
-        '400': { description: File missing, invalid storagePath, or invalid kind }
+        '400': { description: File missing, invalid storagePath, fileId not on this document, or invalid kind }
         '403': { description: Not on the document team, its contractor, or the project's DC }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { description: "kind: out, but the current round has no reviewed copy" }
+        '409': { description: "kind: out, but the current round has no reviewed copy; or fileId is already the current file" }
 
   /documents/{id}:
     delete:
@@ -3185,6 +3268,28 @@ components:
         refreshToken: { type: string, description: JWT refresh token for POST /auth/refresh, valid 7d (JWT_REFRESH_EXPIRES_IN) }
         user: { $ref: '#/components/schemas/AuthUser' }
 
+    DocumentFileVersion:
+      type: object
+      properties:
+        id: { type: integer }
+        kind: { type: string, enum: [in, out], description: "in = document file, out = reviewed/signed copy" }
+        rev: { type: integer }
+        name: { type: string }
+        size: { type: string, example: 2.4 MB }
+        url: { type: string, description: Download URL }
+        uploadedAt: { type: string, format: date-time }
+        current: { type: boolean, description: The file the document shows now (inFile / outFile) }
+        replaces: { type: integer, nullable: true, description: For a later copy within the same round, the id of the file it superseded }
+    ZipEntry:
+      type: object
+      properties:
+        path: { type: string, description: "Path inside the zip; folders end with /" }
+        dir: { type: boolean }
+        size: { type: integer, description: Unzipped bytes }
+        compressedSize: { type: integer }
+        modified: { type: string, nullable: true, description: "Local time as stored in the zip (no time zone), e.g. 2026-12-12T09:00:36" }
+        supported: { type: boolean, description: "Whether GET /documents/{id}/file?entry= can extract it" }
+        encrypted: { type: boolean }
     HistoryEntry:
       type: object
       properties:
