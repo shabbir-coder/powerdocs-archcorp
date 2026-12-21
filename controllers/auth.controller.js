@@ -6,6 +6,8 @@ const { comparePassword } = require('../utils/password');
 const { signSession, signRefresh, verifyRefresh } = require('../utils/jwt');
 const { verifyMicrosoftToken } = require('../utils/msVerify');
 const { STAFF_ROLES } = require('../utils/access');
+const { decodeSignature } = require('../services/approvalStamp.service');
+const { uploadBuffer } = require('../config/firebase');
 
 const DEV_BYPASS = process.env.AUTH_DEV_BYPASS === 'true';
 
@@ -202,6 +204,41 @@ async function me(req, res, next) {
   }
 }
 
+// GET /auth/me/signature — the saved signature as a PNG/JPEG data URL (staff
+// only), fetched here so the browser can draw it onto a PDF (the storage host
+// sends no CORS headers). null when none is saved.
+async function mySignature(req, res, next) {
+  try {
+    if (req.user.role === 'Contractor') return res.json({ signature: null });
+    const url = await employeeModel.getSignatureUrl(await getPool(), req.user.id);
+    if (!url) return res.json({ signature: null });
+    const file = await fetch(url).catch(() => null);
+    if (!file?.ok) return res.json({ signature: null });
+    const buf = Buffer.from(await file.arrayBuffer());
+    const type = buf[0] === 0x89 ? 'image/png' : 'image/jpeg';
+    res.json({ signature: `data:${type};base64,${buf.toString('base64')}` });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// PUT /auth/me/signature — saves { signature: PNG/JPEG data URL } as the
+// user's signature: offered by the markup signature tool and the RE approval.
+async function saveMySignature(req, res, next) {
+  try {
+    if (req.user.role === 'Contractor') return res.status(403).json({ error: 'Only staff keep a saved signature' });
+    const buf = decodeSignature(req.body?.signature);
+    if (!buf) return res.status(400).json({ error: 'signature must be a PNG or JPEG data URL' });
+    if (buf.length > 1024 * 1024) return res.status(400).json({ error: 'signature image is too large (max 1 MB)' });
+    const ext = buf[0] === 0x89 ? 'png' : 'jpg';
+    const url = await uploadBuffer(buf, `signatures/${req.user.id}_${crypto.randomUUID()}.${ext}`, ext === 'png' ? 'image/png' : 'image/jpeg');
+    await employeeModel.setSignatureUrl(await getPool(), req.user.id, url);
+    res.json({ signatureUrl: url });
+  } catch (err) {
+    next(err);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Staff SSO from task.archcorp.ai (Admin / Reviewer only).
 //
@@ -319,4 +356,6 @@ async function exchangeAuthLinkCode(req, res, next) {
   }
 }
 
-module.exports = { login, loginStaff, loginContractor, loginDev, devOptions, loginMicrosoft, refresh, me, authLink, exchangeAuthLinkCode };
+module.exports = {
+  login, loginStaff, loginContractor, loginDev, devOptions, loginMicrosoft, refresh, me, mySignature, saveMySignature, authLink, exchangeAuthLinkCode,
+};

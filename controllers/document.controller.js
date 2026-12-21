@@ -12,6 +12,7 @@ const memberReviewModel = require('../models/memberReview.model');
 const markupModel = require('../models/markup.model');
 const notificationService = require('../services/notification.service');
 const workflowService = require('../services/workflow.service');
+const transferService = require('../services/transfer.service');
 const chatModel = require('../models/chat.model');
 const { broadcastMessage } = require('../realtime/chat.socket');
 const emailLogModel = require('../models/emailLog.model');
@@ -24,7 +25,9 @@ const {
   bucket, uploadBuffer, deleteFile, createUploadSession, uploadSessionOffset, describeStoredFile,
 } = require('../config/firebase');
 const { getPerson } = require('../utils/person');
-const { actorRole } = require('../utils/access');
+const { actorRole, documentScope } = require('../utils/access');
+const { isContractor, isReleased, RELEASED_SQL } = require('../utils/contractorView');
+const { Filters } = require('../utils/listQuery');
 const { sendMail } = require('../config/mailer');
 const { FORM_CODE, ADISC, stageOf, stageCodeFor, buildDocNo } = require('../utils/docNumbering');
 const { listZip, sendZipEntry, isZipName, ZipError } = require('../utils/zip');
@@ -135,6 +138,9 @@ async function createDocument(req, res, next) {
     const projects = await projectModel.getAll(pool);
     const project = projects.find((p) => p.id === body.project);
     if (!project) return res.status(400).json({ error: `Unknown project ${body.project}` });
+
+    // transfer=true: Send files — a file sent to engineers outside the review workflow.
+    if (String(body.transfer) === 'true') return await createTransfer(req, res, pool, project);
 
     // archived=true files a past (pre-DCC) document straight into the archive:
     // completed flow, no review round, nobody notified. Used by the folder import.
@@ -250,11 +256,79 @@ async function createDocument(req, res, next) {
   }
 }
 
+// ---- Send files (services/transfer.service.js) ----
+// One file per call: the web sends each picked file as its own POST /documents.
+async function createTransfer(req, res, pool, project) {
+  const body = req.body;
+  const user = req.user;
+  if (!(await transferService.canSend(pool, user, project.id))) {
+    return res.status(403).json({ error: "Only an Admin or this project's Document Controller can send files" });
+  }
+  const recipients = parseReviewers(body);
+  const check = await transferService.checkRecipients(pool, recipients);
+  if (check.error) return res.status(400).json({ error: check.error });
+  const { source, error: sourceError } = transferService.parseSource(body.source);
+  if (sourceError) return res.status(400).json({ error: sourceError });
+  const { dueDays, error: dueError } = transferService.parseDueDays(body.dueDate);
+  if (dueError) return res.status(400).json({ error: dueError });
+  const purpose = body.purpose === 'info' ? 'info' : 'review';
+  if (body.purpose && !['info', 'review'].includes(body.purpose)) {
+    return res.status(400).json({ error: "purpose must be 'review' or 'info'" });
+  }
+
+  let directUpload = null;
+  if (body.storagePath) {
+    directUpload = await resolveStoredUpload(req, body.storagePath);
+    if (directUpload.error) return res.status(400).json({ error: directUpload.error });
+  } else if (!req.file) {
+    return res.status(400).json({ error: 'A file is required (storagePath from POST /documents/uploads, or file)' });
+  }
+  const originalName = directUpload ? safeFileName(body.fileName || directUpload.name) : req.file.originalname;
+  const title = String(body.title || '').trim().slice(0, 400) || originalName.replace(/\.[^.]+$/, '');
+
+  const firm = await transferService.internalFirmId(pool);
+  const docType = body.type ? await lookupModel.getDocTypeByName(pool, body.type) : null;
+  const cnt = (await documentModel.countForProject(pool, project.id)) + 1;
+  const disciplines = body.discipline
+    ? [body.discipline]
+    : [...new Set(check.people.map((p) => p.disc).filter((d) => d && d !== '-'))];
+  const now = new Date().toISOString();
+  const doc = {
+    id: genId('d'), ref: `${project.pid}-TRF-${String(cnt).padStart(3, '0')}`, project: project.id,
+    type: docType?.name || String(body.type || '').trim().slice(0, 100) || 'Sent file', title, disciplines, firm,
+    submittedBy: user.id, reviewers: recipients, status: transferService.PURPOSE_STATUS[purpose], flow: 'In-Process',
+    priority: ['High', 'Medium', 'Low'].includes(body.priority) ? body.priority : 'Medium', round: 1,
+    category: docType?.category || 'Others', dueDays, created: now, updated: now, storage: `/${project.pid}/Sent files/`,
+    step: 'transfer', kind: transferService.KIND, source,
+    docNo: String(body.externalRef || '').trim().slice(0, 150) || null,
+    createdByOrg: String(body.fromOrg || '').trim().slice(0, 200) || null,
+  };
+  await documentModel.insert(pool, doc);
+
+  const stored = directUpload ? { url: directUpload.url, size: directUpload.size } : await storeUploadedFile(doc.id, 'in', 1, req.file);
+  await documentModel.insertFile(pool, {
+    documentId: doc.id, kind: 'in', originalName, storedName: stored.url, version: 1, sizeLabel: stored.size, uploadedAt: now,
+  });
+
+  const note = String(body.remarks || '').trim();
+  await transferService.addComment(pool, doc, user, note);
+  const names = check.people.map((p) => p.name);
+  const historyEntry = await transferService.addHistory(pool, doc, user, 'Sent',
+    `Sent ${purpose === 'info' ? 'for information' : 'for review'} to ${names.length > 4 ? `${names.slice(0, 4).join(', ')} +${names.length - 4}` : names.join(', ')}`
+    + `${source ? ` · ${source}${doc.docNo ? ` ${doc.docNo}` : ''}` : ''}`);
+  await transferService.tellRecipients(pool, user, doc, recipients, { base: transferService.appUrl(req), note });
+
+  const document = await documentModel.getByIdFull(pool, doc.id);
+  return res.status(201).json({ document, historyEntries: [historyEntry] });
+}
+
 async function addComment(req, res, next) {
   try {
     const pool = await getPool();
     const { id } = req.params;
-    const { txt, isSnag, loc, page } = req.body;
+    const { txt, loc, page } = req.body;
+    // Review points (snags) are raised by the internal team; a contractor posts comments.
+    const isSnag = !!req.body.isSnag && !isContractor(req.user);
     const actorId = req.user.id;
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
@@ -345,7 +419,7 @@ async function review(req, res, next) {
     if (trimmedNarration) {
       await threadModel.insert(pool, {
         id: genId('sn'), documentId: id, seqIndex: await threadModel.getNextSeqIndex(pool, id),
-        by: actorId, role, type: 'comment', loc: null, status: null, txt: trimmedNarration, parent: null, at: now,
+        by: actorId, role, type: 'comment', loc: null, status: 'decision', txt: trimmedNarration, parent: null, at: now,
       });
     }
 
@@ -353,8 +427,10 @@ async function review(req, res, next) {
       id: genId('h'), doc: id, project: doc.project, at: now, action: status, actor: actorId, role,
       round: doc.round, comment: trimmedNarration || `Decision: ${status}`,
     });
+    // The submitter hears of a decision; an in-review status stays internal (contractor view).
+    const decided = isReleased({ step: null, flow, status });
     await workflowService.notify(pool, {
-      to: [doc.submittedBy, ...doc.reviewers], from: actorId, doc, kind: 'decision',
+      to: [...(decided ? [doc.submittedBy] : []), ...doc.reviewers], from: actorId, doc, kind: 'decision',
       text: `${doc.docNo || doc.ref} — ${status}${trimmedNarration ? ': ' + trimmedNarration.slice(0, 100) : ''}`,
     });
 
@@ -442,11 +518,12 @@ async function resubmit(req, res, next) {
   }
 }
 
-// Who may swap a document's file for an edited copy: the people on the document
-// (submitter, tagged engineers, RE), its contractor firm, and Admin / the project's DC.
+// Who may swap a document's file for an edited copy: the internal team on the
+// document (staff submitter, tagged engineers, RE) and Admin / the project's DC.
+// Not contractors — a wrong submission is withdrawn with a callback request.
 async function canReplaceFile(pool, user, doc) {
   if (user.role === 'Admin') return true;
-  if (user.role === 'Contractor') return doc.submittedBy === user.id || (!!user.firm && user.firm === doc.firm);
+  if (user.role === 'Contractor') return false;
   if (doc.submittedBy === user.id || doc.reviewers.includes(user.id) || doc.re === user.id) return true;
   return user.role === 'DC' && assignmentModel.canAccessProject(pool, doc.project, user.id, user.role);
 }
@@ -467,7 +544,7 @@ async function replaceFile(req, res, next) {
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     if (!(await canReplaceFile(pool, req.user, doc))) {
-      return res.status(403).json({ error: 'Only the document team, its contractor, or the DC can replace its file' });
+      return res.status(403).json({ error: 'Only the internal document team or the DC can replace its file' });
     }
     const restoreFrom = req.body?.fileId != null && req.body.fileId !== '' ? await documentModel.getFile(pool, id, req.body.fileId) : null;
     if (req.body?.fileId != null && req.body.fileId !== '' && !restoreFrom) return res.status(400).json({ error: 'fileId is not a file of this document' });
@@ -526,7 +603,7 @@ async function workflowAction(req, res, next) {
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     const { action, ...body } = req.body || {};
-    const result = await workflowService.act(pool, req.user, doc, action, body);
+    const result = await workflowService.act(pool, req.user, doc, action, body, { appUrl: transferService.appUrl(req) });
     const document = await documentModel.getByIdFull(pool, id);
     res.json({ document, ...result });
   } catch (err) {
@@ -590,7 +667,9 @@ async function list(req, res, next) {
 async function listHistory(req, res, next) {
   try {
     const pool = await getPool();
-    const { items, pagination } = await historyModel.list(pool, req.query);
+    // The timeline is internal: a contractor gets only their own actions.
+    const query = isContractor(req.user) ? { ...req.query, actor: req.user.id } : req.query;
+    const { items, pagination } = await historyModel.list(pool, query);
     res.json(withPagination({ history: items }, pagination));
   } catch (err) {
     next(err);
@@ -601,9 +680,11 @@ async function listMarkups(req, res, next) {
   try {
     const pool = await getPool();
     const { items, pagination } = await markupModel.list(pool, req.query);
+    // Markups are internal until the review is released to the contractor.
+    const allowed = isContractor(req.user) ? await releasedDocIds(pool, req.user) : null;
     const markups = {};
     for (const m of items) {
-      markups[m.documentId] = m.marks;
+      if (!allowed || allowed.has(m.documentId)) markups[m.documentId] = m.marks;
     }
     res.json(withPagination({ markups }, pagination));
   } catch (err) {
@@ -611,11 +692,20 @@ async function listMarkups(req, res, next) {
   }
 }
 
+/** Ids of the documents a contractor can see whose review has been released to them. */
+async function releasedDocIds(pool, user) {
+  const request = pool.request();
+  const scope = documentScope(new Filters(request, {}), user);
+  const { recordset } = await request.query(`SELECT Id FROM dbo.DccDocuments WHERE ${RELEASED_SQL} = 1${scope ? ` AND ${scope}` : ''}`);
+  return new Set(recordset.map((r) => r.Id));
+}
+
 async function saveMarkups(req, res, next) {
   try {
     const pool = await getPool();
     const { id } = req.params;
     const { marks } = req.body;
+    if (isContractor(req.user)) return res.status(403).json({ error: 'Markups are made by the internal review team' });
     if (!Array.isArray(marks)) return res.status(400).json({ error: 'marks array is required' });
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
@@ -631,13 +721,18 @@ async function saveMarkups(req, res, next) {
   }
 }
 
+/** The project's internal team (no contractors — review requests and follow-ups are internal), minus `except`. */
+async function internalMembers(pool, projectId, except) {
+  return (await assignmentModel.getForProject(pool, projectId)).filter((m) => m.t !== 'contractor').map((m) => m.a).filter((pid) => pid !== except);
+}
+
 async function notifyTeam(req, res, next) {
   try {
     const pool = await getPool();
     const { id } = req.params;
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
-    const members = (await assignmentModel.getForProject(pool, doc.project)).map((m) => m.a).filter((pid) => pid !== req.user.id);
+    const members = await internalMembers(pool, doc.project, req.user.id);
     const label = doc.docNo || doc.ref;
     const now = new Date().toISOString();
     const notification = await notificationService.create(pool, {
@@ -667,7 +762,7 @@ async function followUp(req, res, next) {
     const doc = await documentModel.getByIdFull(pool, id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
     const label = doc.docNo || doc.ref;
-    const members = (await assignmentModel.getForProject(pool, doc.project)).map((m) => m.a).filter((pid) => pid !== req.user.id);
+    const members = await internalMembers(pool, doc.project, req.user.id);
     const now = new Date().toISOString();
     const message = await chatModel.insert(pool, {
       id: genId('m'), project: doc.project, by: req.user.id, kind: 'msg', at: now,
@@ -700,6 +795,13 @@ async function requestedFile(pool, req, res) {
   const doc = await documentModel.getByIdFull(pool, id);
   if (!doc) return void res.status(404).json({ error: 'Document not found' });
   if (!(await documentModel.isVisible(pool, id, req.user))) return void res.status(403).json({ error: 'You do not have access to this document' });
+  if (isContractor(req.user)) {
+    // Contractor: their submitted file while in review; the current and reviewed copies once released.
+    if (req.query.fileId) return void res.status(403).json({ error: 'Earlier files are visible to the internal team only' });
+    const file = req.query.which === 'out' ? (doc.released ? doc.outFile : null) : (doc.released ? doc.inFile : doc.submittedFile || doc.inFile);
+    if (!file?.url) return void res.status(404).json({ error: 'File not available' });
+    return file;
+  }
   if (req.query.fileId) {
     const file = await documentModel.getFile(pool, id, req.query.fileId);
     if (!file?.url) return void res.status(404).json({ error: 'File not found on this document' });
@@ -768,7 +870,9 @@ async function listFiles(req, res, next) {
     const pool = await getPool();
     const { id } = req.params;
     if (!(await documentModel.getByIdFull(pool, id))) return res.status(404).json({ error: 'Document not found' });
-    if (!(await documentModel.isVisible(pool, id, req.user))) return res.status(403).json({ error: 'You do not have access to this document' });
+    if (isContractor(req.user) || !(await documentModel.isVisible(pool, id, req.user))) {
+      return res.status(403).json({ error: 'The file history is visible to the internal team only' });
+    }
     res.json({ files: await documentModel.listFiles(pool, id) });
   } catch (err) {
     next(err);
@@ -822,6 +926,9 @@ async function removeDocument(req, res, next) {
     const pool = await getPool();
     const doc = await documentModel.getByIdFull(pool, req.params.id);
     if (!doc) return res.status(404).json({ error: 'Document not found' });
+    if (!(await workflowService.canDeleteDocument(pool, req.user, doc))) {
+      return res.status(403).json({ error: 'Only an Admin, or a DC / reviewer on this document or its project, can delete it' });
+    }
     await documentModel.remove(pool, doc.id);
     res.status(204).send();
   } catch (err) {

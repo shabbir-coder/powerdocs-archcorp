@@ -69,6 +69,21 @@ tags:
          save **both** new tokens (the refresh token is rotated), and retry the original call once.
       4. If `/auth/refresh` itself returns 401, the session is over. Clear the tokens and send the user back to sign-in.
   - name: Documents
+    description: |
+      **What a contractor sees.** Contractors are outside the internal review team. Every response that
+      carries `document` / `documents` / `history` / `historyEntries` is reduced for a contractor:
+      - While Archcorp is reviewing (`released: false`): `status` is `Submitted` (or `Re-submitted`),
+        `flow` is `In-Process`, no `step`, no `outFile`, and `inFile` is the file they submitted (not a copy
+        the team replaced it with). The thread holds only the contractor side's own posts.
+      - Once the review is back with them (`released: true` — workflow step `revise` / `sent` / `accepted`,
+        or a decided older document): the real `status` / `flow` / `step`, the reviewed / signed `outFile`,
+        the markups, and from the thread the review points (snags) with their replies, the decision
+        narration (`status: decision`) and their own posts.
+      - Always empty for them: `reviewers`, `re`, `reviewedBy`, `team`, `memberReviews`. History (`GET /history`,
+        `historyEntries`) holds only their own actions. `GET /documents/{id}/files` is 403; `?fileId=` on the file
+        endpoints is 403. Status / flow / step filters and sorting use what they can see.
+      - They cannot save markups, raise snags (`isSnag` is ignored), or replace files — a wrong submission is
+        withdrawn with `request-callback` (POST /documents/{id}/workflow).
   - name: Clients
   - name: Projects
   - name: Assignments
@@ -106,6 +121,9 @@ tags:
       - `sent` (Document issued to you): contractor
       - `accepted` (Accepted by contractor)
       - `status` (Status update)
+      - `callback` (Callback request): a contractor asked to withdraw a document, or DC / a reviewer decided it
+      - `client` (Client response): an outside client approved / rejected a document through its share link
+      - `transfer` (File sent to you): Send files — a file was sent to you, a recipient marked one you sent, or all recipients finished
       - `followup` (Follow-up requested)
       - `message` (New message)
 
@@ -370,6 +388,44 @@ paths:
                         properties:
                           signatureUrl: { type: string, nullable: true }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /auth/me/signature:
+    get:
+      tags: [Auth]
+      summary: The saved signature as a data URL (staff), for placing it on a document
+      description: Fetched through the API so a client can draw it onto a PDF (the storage host sends no CORS headers). Contractors always get null.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  signature: { type: string, nullable: true, description: "data:image/png;base64,… — null if none saved" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [Auth]
+      summary: Save a signature (staff) — used by the markup signature tool and RE approvals
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [signature]
+              properties:
+                signature: { type: string, description: "PNG/JPEG data URL, max 1 MB" }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  signatureUrl: { type: string }
+        '400': { description: Not a PNG/JPEG data URL, or over 1 MB }
+        '403': { description: Contractors don't keep a saved signature }
 
   # ---------------- Documents ----------------
   /documents:
@@ -496,6 +552,10 @@ paths:
           in: query
           schema: { type: boolean }
           description: "`true` = In-Process and past its due days (same rule as the web app); `false` = everything else."
+        - name: kind
+          in: query
+          schema: { type: string, enum: [transfer, submittal] }
+          description: "`transfer` = only sent files (Send files); `submittal` = everything else."
         - name: sort
           in: query
           schema: { type: string, enum: [created, updated, ref, title, status, flow, priority, round, type, due] }
@@ -542,6 +602,22 @@ paths:
                   description: >-
                     true files a past (pre-DCC) document straight into the archive — flow `Completed`,
                     no notifications. Not allowed for Contractors (403).
+                transfer:
+                  type: boolean
+                  description: >-
+                    **Send files** — true sends one file to staff (`reviewers` = the recipients, required)
+                    outside the review workflow: no RE, contractor or numbering steps; the document gets
+                    `kind: transfer`, `step: transfer`, firm = Archcorp, ref `<pid>-TRF-nnn`. Admin, or a DC on
+                    the project (else 403). Contractors never see sent files. Recipients get a `transfer`
+                    notification and an email with a link. A file is required (`storagePath` or `file`).
+                    `type`, `discipline` and `firm` are optional here (discipline defaults to the recipients').
+                    Send several files as several calls. Recipients then use the `transfer-opened` /
+                    `transfer-reviewed` workflow actions.
+                source: { type: string, enum: [Aconex, Unifier, Email, Other], description: "transfer only — where the file came from" }
+                externalRef: { type: string, maxLength: 150, description: "transfer only — the Aconex / Unifier number; stored as docNo (searchable)" }
+                fromOrg: { type: string, maxLength: 200, description: "transfer only — company that issued it; stored as createdByOrg" }
+                purpose: { type: string, enum: [review, info], default: review, description: "transfer only — review: status `Under Review`, recipients mark it reviewed; info: status `For Information`, they mark it seen" }
+                dueDate: { type: string, format: date, description: "transfer only — review by this date (default 7 days)" }
                 status: { type: string, description: "Archived imports only — final status (default `For Information`)." }
                 issuedAt: { type: string, format: date-time, description: "Archived imports only — original issue date, stored as Created." }
                 storagePath:
@@ -665,6 +741,129 @@ paths:
                     items: { $ref: '#/components/schemas/DocumentFileVersion' }
         '403': { description: The user cannot see this document }
         '404': { $ref: '#/components/responses/NotFound' }
+  /documents/{id}/share:
+    get:
+      tags: [Documents]
+      summary: The document's client share link (or null) and every client response
+      description: Admin / DC / Reviewer who can see the document. Contractors get 403.
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  share: { allOf: [ $ref: '#/components/schemas/ShareLink' ], nullable: true }
+                  responses:
+                    type: array
+                    description: Newest first
+                    items: { $ref: '#/components/schemas/ClientResponse' }
+        '403': { description: Not internal staff, or cannot see this document }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Documents]
+      summary: Get the share link, creating one if there is none
+      description: |
+        A document has at most one live link. The page at `url` needs no sign-in: it shows the
+        document's current file (download allowed) and lets the client approve or reject it with a
+        note. Their answer is logged in history (`Client approved` / `Client rejected`, actor `client`,
+        role `Client`), shown as the document's `clientReview` and notified (kind `client`) to DC, the
+        tagged engineers, the RE and whoever made the link. It does not move the workflow.
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      responses:
+        '200':
+          description: The link already existed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  share: { $ref: '#/components/schemas/ShareLink' }
+                  historyEntries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
+        '201': { description: Created (same body, with a `Share link created` history entry) }
+        '403': { description: Not internal staff, or cannot see this document }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Documents]
+      summary: Revoke the share link — the old URL stops working
+      parameters: [ $ref: '#/components/parameters/DocumentId' ]
+      responses:
+        '200':
+          description: 'Revoked: `{ share: null, historyEntries: [ Share link revoked ] }`'
+        '403': { description: Not internal staff, or cannot see this document }
+        '404': { description: No such document, or no live link }
+  /public/shares/{token}:
+    get:
+      tags: [Documents]
+      summary: (No sign-in) What a client's share page shows
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  document:
+                    type: object
+                    properties:
+                      ref: { type: string }
+                      title: { type: string }
+                      type: { type: string }
+                      round: { type: integer }
+                      project: { type: object, nullable: true, properties: { pid: { type: string }, name: { type: string } } }
+                      file: { type: object, nullable: true, properties: { name: { type: string }, size: { type: integer, nullable: true } } }
+                  sharedBy: { type: string, nullable: true }
+                  response:
+                    type: object
+                    nullable: true
+                    description: The client's latest answer on the current revision
+                    properties:
+                      decision: { type: string, enum: [approved, rejected] }
+                      note: { type: string }
+                      name: { type: string }
+                      at: { type: string, format: date-time }
+        '404': { description: Unknown or revoked link, or the document was removed }
+  /public/shares/{token}/file:
+    get:
+      tags: [Documents]
+      summary: (No sign-in) The shared document's current file
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+        - { name: download, in: query, description: Any value sends it as an attachment, schema: { type: string } }
+      responses:
+        '200': { description: The file bytes }
+        '404': { description: Unknown or revoked link, or no file }
+  /public/shares/{token}/response:
+    post:
+      tags: [Documents]
+      summary: (No sign-in) The client approves or rejects the shared document
+      description: A note is required to reject. At most 10 answers per link per hour (then 429).
+      security: []
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, name]
+              properties:
+                decision: { type: string, enum: [approved, rejected] }
+                name: { type: string, maxLength: 100 }
+                note: { type: string, maxLength: 1000 }
+      responses:
+        '201': { description: 'Recorded: `{ response: { decision, note, name, at } }`' }
+        '400': { description: Missing / invalid decision, name or (to reject) note }
+        '404': { description: Unknown or revoked link }
+        '429': { description: Too many answers on this link }
   /documents/{id}/file:
     get:
       tags: [Documents]
@@ -795,8 +994,10 @@ paths:
   /documents/{id}:
     delete:
       tags: [Documents]
-      summary: Permanently delete a document (Admin / DC only)
+      summary: Permanently delete a document (Admin, or a DC / reviewer on it or its project)
       description: >
+        Allowed for an Admin, and for a DC or Reviewer who can see the document (on its project team,
+        or its submitter / a tagged engineer / its RE). Not for contractors — they ask with `request-callback`.
         Removes the document together with its file records, comment thread, history,
         markups, member reviews, notifications and email-log rows, in one transaction.
         Cannot be undone. Stored files in Firebase Storage are not removed.
@@ -1007,6 +1208,25 @@ paths:
           - `re` (Admin/Reviewer only; not once the RE has approved): sets the document's RE, which `forward` then uses by default. At step `re` it is handed straight to the new RE (`approval`) and the previous RE gets `status`; otherwise the new RE gets `status`.
           - 409 if the person already has that part on the document. A DC is project-level — add one with `POST /projects/{id}/team`.
 
+        **Callback** (any document, with or without `step`) — a contractor withdraws a wrongly submitted document:
+        - `request-callback` (the document's contractor: its submitter or the same firm): `reason` (required, max 500).
+          Allowed until it has been issued back to them (not at `sent` / `accepted`, nor a completed older document);
+          409 if one is already pending. Sets `document.callback`; DC, the engineers and the RE get `callback`.
+        - `approve-callback` (Admin, or a DC / reviewer who may delete it): the document is **deleted**. Response
+          `{ document: null, historyEntries: [], deleted: true }`. The contractors and the team get `callback`
+          (with no `docId`, since the document is gone).
+        - `reject-callback` (same people): optional `comment`. Clears `callback`; the contractors get `callback` with the comment.
+
+        **Sent files** (`kind: transfer`, see POST /documents `transfer`) — only these actions apply (others 409):
+        - `transfer-opened` (a recipient): records that they opened it (history `Opened`, once; anyone else: no-op).
+          Shown in `openedBy`. Call it when a recipient opens the file.
+        - `transfer-reviewed` (a recipient): optional `comment`. Adds them to `reviewedBy` (history `Reviewed`, or
+          `Seen` for purpose info); 409 if already marked. When every recipient has marked it, flow becomes
+          `Completed` (status `Reviewed`, or stays `For Information`) and the sender gets `transfer`. A comment
+          also tells the sender.
+        - `add-member` (the sender, or Admin / the project's DC): `person`, optional `comment`; `as` must be
+          `engineer` (or omitted). Adds a recipient (notified and emailed); a completed file reopens.
+
         Every hand-over is saved as a notification and pushed (see the Notifications tag for kinds).
       parameters: [ $ref: '#/components/parameters/DocumentId' ]
       requestBody:
@@ -1017,11 +1237,12 @@ paths:
               type: object
               required: [action]
               properties:
-                action: { type: string, enum: [assign, reviewed, forward, send-back, decide, send-to-contractor, accept, add-member] }
+                action: { type: string, enum: [assign, reviewed, forward, send-back, decide, send-to-contractor, accept, add-member, request-callback, approve-callback, reject-callback, transfer-opened, transfer-reviewed] }
+                reason: { type: string, maxLength: 500, description: request-callback — why it should be withdrawn }
                 person: { type: string, description: add-member — employee id }
                 as: { type: string, enum: [engineer, re], description: add-member — the part they play on the document }
                 reviewers: { type: array, items: { type: string }, description: assign }
-                comment: { type: string, description: assign / reviewed / forward / send-back / accept }
+                comment: { type: string, description: assign / reviewed / forward / send-back / accept / reject-callback }
                 re: { type: string, description: forward — RE employee id (default the project's RE) }
                 status: { type: string, enum: [Approved, Approved with Comments, Revise and re-submit, Rejected], description: decide }
                 narration: { type: string, description: decide }
@@ -1037,6 +1258,9 @@ paths:
               sendToContractor: { summary: DC issues it, value: { action: send-to-contractor, remarks: Issued for construction } }
               accept: { summary: Contractor accepts, value: { action: accept } }
               addEngineer: { summary: DC adds an engineer from the register's Team list, value: { action: add-member, as: engineer, person: e_pd36 } }
+              requestCallback: { summary: Contractor asks to withdraw it, value: { action: request-callback, reason: Wrong drawing attached } }
+              approveCallback: { summary: DC approves — the document is deleted, value: { action: approve-callback } }
+              rejectCallback: { summary: DC keeps it, value: { action: reject-callback, comment: Correct file — review continues } }
       responses:
         '200':
           description: Step done
@@ -1045,9 +1269,13 @@ paths:
               schema:
                 type: object
                 properties:
-                  document: { $ref: '#/components/schemas/Document' }
+                  document:
+                    allOf: [ $ref: '#/components/schemas/Document' ]
+                    nullable: true
+                    description: null after approve-callback (deleted)
                   historyEntries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
                   transmittal: { type: object, description: send-to-contractor only }
+                  deleted: { type: boolean, description: approve-callback only }
         '400': { description: Missing/invalid field (e.g. no signature to approve, no RE set) }
         '403': { description: Not allowed for your role at this step }
         '404': { $ref: '#/components/responses/NotFound' }
@@ -3307,6 +3535,7 @@ components:
       type: object
       properties:
         id: { type: string }
+        seq: { type: integer, description: "Position in the document's thread. A reply's `parent` is its parent's seq — use it, not the array index (a contractor gets a filtered thread)" }
         by: { type: string }
         role: { type: string }
         type: { type: string, enum: [comment, snag, reply] }
@@ -3315,9 +3544,9 @@ components:
           nullable: true
           properties: { x: { type: number }, y: { type: number } }
         page: { type: integer, nullable: true }
-        status: { type: string, enum: [open, resolved], nullable: true }
+        status: { type: string, enum: [open, resolved, decision], nullable: true, description: "open/resolved for snags; decision = the reviewer's decision narration (a comment)" }
         txt: { type: string }
-        parent: { type: integer, nullable: true }
+        parent: { type: integer, nullable: true, description: "reply: the seq of the item replied to" }
         at: { type: string, format: date-time }
 
     RevisionEntry:
@@ -3396,8 +3625,14 @@ components:
         revisions: { type: array, items: { $ref: '#/components/schemas/RevisionEntry' } }
         step:
           type: string
-          enum: [assign, engineers, dc, re, revise, approved, sent, accepted]
-          description: Site review workflow step (see POST /documents/{id}/workflow). Absent on documents that predate the workflow.
+          enum: [assign, engineers, dc, re, revise, approved, sent, accepted, transfer]
+          description: Site review workflow step (see POST /documents/{id}/workflow). Absent on documents that predate the workflow. Always `transfer` on a sent file.
+        kind:
+          type: string
+          enum: [transfer]
+          description: "`transfer` = a sent file (Send files): `reviewers` are its recipients, `submittedBy` the sender, `docNo` the Aconex / Unifier number. Absent on ordinary submittals."
+        source: { type: string, enum: [Aconex, Unifier, Email, Other], description: Sent files — where the file came from }
+        openedBy: { type: array, items: { type: string }, description: Sent files only — recipients who have opened it (reviewedBy = marked it reviewed / seen) }
         re: { type: string, description: RE (approver) the document was forwarded to }
         reviewedBy: { type: array, items: { type: string }, description: Tagged engineers who marked the current round reviewed }
         team:
@@ -3416,6 +3651,45 @@ components:
                 type: array
                 items: { type: string, enum: [Submitted by, Engineer, RE, DC] }
               reviewed: { type: boolean, description: A tagged engineer who marked the current round reviewed }
+        released:
+          type: boolean
+          description: >-
+            The review outcome is back with the contractor (workflow step revise / sent / accepted, or a decided
+            older document). Until then a contractor sees a neutral status — see the Documents tag.
+        callback:
+          type: object
+          nullable: true
+          description: A contractor's pending request to withdraw the document (see request-callback)
+          properties:
+            by: { type: string, description: Contractor person id }
+            at: { type: string, format: date-time }
+            reason: { type: string }
+        clientReview:
+          allOf: [ $ref: '#/components/schemas/ClientResponse' ]
+          nullable: true
+          description: >-
+            The latest answer an outside client gave through the document's share link (any round —
+            compare `round` with the document's). Not sent to contractors.
+
+    ClientResponse:
+      type: object
+      properties:
+        id: { type: integer }
+        documentId: { type: string }
+        round: { type: integer, description: The revision the client answered on }
+        decision: { type: string, enum: [approved, rejected] }
+        note: { type: string }
+        name: { type: string, description: Name the client typed }
+        at: { type: string, format: date-time }
+
+    ShareLink:
+      type: object
+      properties:
+        token: { type: string }
+        url: { type: string, description: 'The page to send the client: `<app>/share/<token>`' }
+        documentId: { type: string }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
 
     Client:
       type: object

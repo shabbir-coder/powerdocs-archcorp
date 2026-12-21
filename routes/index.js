@@ -17,13 +17,19 @@ const chatRoutes = require('./chat.routes');
 const lookupRoutes = require('./lookup.routes');
 const notificationRoutes = require('./notification.routes');
 const accRoutes = require('./acc.routes');
+const publicRoutes = require('./public.routes');
 const { requireAuth } = require('../middleware/auth');
+const { contractorViewMiddleware } = require('../utils/contractorView');
 
 const router = express.Router();
 
 // Public: sign-in endpoints only. Everything below requires a valid session.
 router.use(authRoutes);
+// Public: a client's share link — the token is the key.
+router.use(publicRoutes);
 router.use(requireAuth);
+// Contractors get documents / history with the internal review parts removed.
+router.use(contractorViewMiddleware);
 
 router.use(documentRoutes);
 router.use(clientRoutes);

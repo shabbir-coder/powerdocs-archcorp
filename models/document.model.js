@@ -2,6 +2,9 @@ const { sql } = require('../config/db');
 const { bindInClause } = require('../utils/sql');
 const { Filters, parsePaging, parseSort, runList } = require('../utils/listQuery');
 const { documentScope } = require('../utils/access');
+const {
+  isReleased, CONTRACTOR_STATUS_SQL, CONTRACTOR_FLOW_SQL, CONTRACTOR_STEP_SQL,
+} = require('../utils/contractorView');
 
 function mapFile(r) {
   if (!r) return null;
@@ -64,14 +67,16 @@ function buildTeam(r, dir) {
   const reviewed = r.Step ? (r.ReviewedIds || '').split(',').filter(Boolean) : [];
   add(r.SubmittedBy, 'Submitted by');
   for (const id of r.ReviewerIds.split(',').filter(Boolean)) add(id, 'Engineer', reviewed.includes(id));
+  // A sent file (Kind 'transfer') is only the sender and the recipients: no RE / DC hand-overs.
+  if (r.Kind === 'transfer') return [...members.values()];
   add(r.ReId || dir.projectRe.get(r.ProjectId), 'RE');
   for (const id of dir.dcsByProject.get(r.ProjectId) || []) add(id, 'DC');
   return [...members.values()];
 }
 
-function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir) {
+function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir, clientReviews, openedBy) {
   const docFiles = files[r.Id] || {};
-  return {
+  const doc = {
     id: r.Id,
     ref: r.Ref,
     project: r.ProjectId,
@@ -115,7 +120,22 @@ function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir) {
     re: r.ReId || undefined,
     reviewedBy: r.Step ? (r.ReviewedIds || '').split(',').filter(Boolean) : undefined,
     team: teamDir ? buildTeam(r, teamDir) : [],
+    // A contractor's request to withdraw a wrongly submitted document, until DC / a reviewer decides it.
+    callback: r.CallbackAt ? { by: r.CallbackBy, at: r.CallbackAt.toISOString(), reason: r.CallbackReason || '' } : null,
+    // The client's latest answer on the document's share link (POST /public/shares/{token}/response).
+    clientReview: (clientReviews && clientReviews[r.Id]) || null,
+    // Send files: a file sent to engineers outside the review workflow (Kind 'transfer').
+    kind: r.Kind || undefined,
+    source: r.Source || undefined,
+    // Recipients of a sent file who have opened it (reviewedBy = marked it reviewed / seen).
+    openedBy: r.Kind === 'transfer' ? (openedBy && openedBy[r.Id]) || [] : undefined,
   };
+  // Whether the review outcome is back with the contractor (see utils/contractorView).
+  doc.released = isReleased(doc);
+  // The file the submitter sent this round (before any internal replace). Not
+  // serialized: only the contractor view uses it.
+  Object.defineProperty(doc, 'submittedFile', { value: mapFile(docFiles.firstIn), enumerable: false });
+  return doc;
 }
 
 async function getLatestFiles(pool, docIds) {
@@ -123,17 +143,21 @@ async function getLatestFiles(pool, docIds) {
   const request = pool.request();
   const inClause = bindInClause(request, 'doc', docIds);
   const { recordset } = await request.query(
-    `SELECT DocumentId, Kind, OriginalName, StoredName, Version, SizeLabel, UploadedAt FROM (
-       SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn
+    `SELECT DocumentId, Kind, OriginalName, StoredName, Version, SizeLabel, UploadedAt, rn, rnFirst FROM (
+       SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn,
+              ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt ASC, f.Id ASC) AS rnFirst
        FROM dbo.DccDocumentFiles f
        JOIN dbo.DccDocuments d ON d.Id = f.DocumentId AND f.Version = d.Round
        WHERE f.DocumentId IN (${inClause})
-     ) x WHERE rn = 1`
+     ) x WHERE rn = 1 OR (rnFirst = 1 AND Kind = 'in')`
   );
+  // in / out: the round's current files. firstIn: the round's first 'in' file — what was submitted.
   const byDoc = {};
   for (const r of recordset) {
     byDoc[r.DocumentId] = byDoc[r.DocumentId] || {};
-    byDoc[r.DocumentId][r.Kind] = r;
+    // ROW_NUMBER() is a BIGINT, which the driver returns as a string.
+    if (Number(r.rn) === 1) byDoc[r.DocumentId][r.Kind] = r;
+    if (Number(r.rnFirst) === 1 && r.Kind === 'in') byDoc[r.DocumentId].firstIn = r;
   }
   return byDoc;
 }
@@ -216,7 +240,7 @@ async function isVisible(pool, docId, user) {
 const DOC_COLUMNS = `Id, Ref, ProjectId, Type, Title, Disciplines, FirmId, SubmittedBy, ReviewerIds, Status, Flow,
   Priority, Round, Category, DueDays, Created, Updated, Storage, Activity, LeadDays, Material, Qty, Mode,
   DocNo, Originator, Functional, Spatial, Form, DiscCode, StageCode, Stage, ReasonForIssue, CreatedByOrg,
-  Step, ReId, ReviewedIds`;
+  Step, ReId, ReviewedIds, CallbackReason, CallbackBy, CallbackAt, Kind, Source`;
 
 // SQL Server rejects a request with more than 2,100 parameters, and each id in
 // an IN clause is one — so an unpaged list (thousands of docs once PowerDocs is
@@ -231,16 +255,33 @@ async function byChunks(ids, load) {
   return merged;
 }
 
+// Who opened each sent file: one 'Opened' history row per recipient (see transfer.service).
+async function getOpenedBy(pool, docIds) {
+  if (!docIds.length) return {};
+  const request = pool.request();
+  const inClause = bindInClause(request, 'doc', docIds);
+  const { recordset } = await request.query(
+    `SELECT DISTINCT DocumentId, Actor FROM dbo.DccDocumentHistory WHERE Action = 'Opened' AND DocumentId IN (${inClause})`,
+  );
+  const byDoc = {};
+  for (const r of recordset) (byDoc[r.DocumentId] = byDoc[r.DocumentId] || []).push(r.Actor);
+  return byDoc;
+}
+
 async function hydrate(pool, recordset) {
   const ids = recordset.map((r) => r.Id);
+  const transferIds = recordset.filter((r) => r.Kind === 'transfer').map((r) => r.Id);
   const thread = require('./thread.model');
   const memberReview = require('./memberReview.model');
-  const [files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir] = await Promise.all([
+  const shareModel = require('./share.model');
+  const [files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir, clientReviews, openedBy] = await Promise.all([
     byChunks(ids, (c) => getLatestFiles(pool, c)), byChunks(ids, (c) => thread.getForDocuments(pool, c)),
     byChunks(ids, (c) => memberReview.getForDocuments(pool, c)), byChunks(ids, (c) => getInFileHistory(pool, c)),
     ids.length ? loadTeamDirectory(pool) : null,
+    byChunks(ids, (c) => shareModel.latestForDocuments(pool, c)),
+    byChunks(transferIds, (c) => getOpenedBy(pool, c)),
   ]);
-  return recordset.map((r) => mapDocumentRow(r, files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir));
+  return recordset.map((r) => mapDocumentRow(r, files, threadByDoc, memberReviewsByDoc, fileHistory, teamDir, clientReviews, openedBy));
 }
 
 // Mirrors the client's overdue rule: In-Process and Math.round(days since Created) > DueDays.
@@ -255,21 +296,32 @@ const SORTS = {
 // `viewer` (the signed-in user) limits the list to the documents they may see.
 async function listFull(pool, query, viewer) {
   const request = pool.request();
+  // A contractor filters and sorts on what they can see: the neutral status
+  // until the review is released, and no internal team filters.
+  const contractor = viewer?.role === 'Contractor';
+  const col = contractor
+    ? { status: CONTRACTOR_STATUS_SQL, flow: CONTRACTOR_FLOW_SQL, step: CONTRACTOR_STEP_SQL, re: '(NULL)', reviewers: "('')" }
+    : { status: 'Status', flow: 'Flow', step: 'Step', re: 'ReId', reviewers: 'ReviewerIds' };
   const filters = new Filters(request, query)
     .search(['Ref', 'Title', 'DocNo'])
-    .in('id', 'Id').in('project', 'ProjectId').in('status', 'Status').in('flow', 'Flow').in('type', 'Type')
+    .in('id', 'Id').in('project', 'ProjectId').in('status', col.status).in('flow', col.flow).in('type', 'Type')
     .in('category', 'Category').in('priority', 'Priority').in('firm', 'FirmId').in('submittedBy', 'SubmittedBy')
     .in('mode', 'Mode').in('stage', 'Stage').in('stageCode', 'StageCode').in('discCode', 'DiscCode')
     .in('originator', 'Originator').in('createdByOrg', 'CreatedByOrg').in('reasonForIssue', 'ReasonForIssue')
-    .in('activity', 'Activity').in('step', 'Step').in('re', 'ReId').intIn('round', 'Round').intIn('revision', 'Round', 1)
-    .inCsv('discipline', 'Disciplines').inCsv('reviewer', 'ReviewerIds')
+    .in('activity', 'Activity').in('step', col.step).in('re', col.re).intIn('round', 'Round').intIn('revision', 'Round', 1)
+    .inCsv('discipline', 'Disciplines').inCsv('reviewer', col.reviewers)
     .dateRange('createdFrom', 'createdTo', 'Created').dateRange('updatedFrom', 'updatedTo', 'Updated')
     .flag('overdue', OVERDUE, `NOT ${OVERDUE}`);
+  // kind=transfer: sent files only; kind=submittal: everything else.
+  if (query.kind === 'transfer') filters.raw("Kind = 'transfer'");
+  else if (query.kind === 'submittal') filters.raw('Kind IS NULL');
   const scope = viewer ? documentScope(filters, viewer) : null;
   if (scope) filters.raw(scope);
   const { rows, pagination } = await runList(request, {
     select: DOC_COLUMNS, from: 'dbo.DccDocuments', filters,
-    orderBy: parseSort(query, SORTS, { key: 'created', order: 'desc' }, 'Id'), paging: parsePaging(query),
+    orderBy: parseSort(query, contractor ? { ...SORTS, status: CONTRACTOR_STATUS_SQL, flow: CONTRACTOR_FLOW_SQL } : SORTS,
+      { key: 'created', order: 'desc' }, 'Id'),
+    paging: parsePaging(query),
   });
   return { items: await hydrate(pool, rows), pagination };
 }
@@ -295,12 +347,20 @@ async function insert(pool, doc) {
     .input('stageCode', doc.stageCode || null).input('stage', doc.stage || null)
     .input('reasonForIssue', doc.reasonForIssue || null).input('createdByOrg', doc.createdByOrg || null)
     .input('step', doc.step || null).input('reId', doc.re || null).input('reviewedIds', doc.step ? '' : null)
+    .input('kind', doc.kind || null).input('source', doc.source || null)
     .query(`INSERT INTO dbo.DccDocuments (${DOC_COLUMNS})
             VALUES (@id, @ref, @project, @type, @title, @disciplines, @firm, @submittedBy, @reviewerIds, @status,
                     @flow, @priority, @round, @category, @dueDays, @created, @updated, @storage, @activity, @leadDays,
                     @material, @qty, @mode,
                     @docNo, @originator, @functional, @spatial, @form, @discCode, @stageCode, @stage, @reasonForIssue, @createdByOrg,
-                    @step, @reId, @reviewedIds)`);
+                    @step, @reId, @reviewedIds, NULL, NULL, NULL, @kind, @source)`);
+}
+
+/** Records (or with null clears) a contractor's callback request. */
+async function setCallback(pool, id, callback) {
+  await pool.request().input('id', id)
+    .input('reason', callback?.reason ?? null).input('by', callback?.by ?? null).input('at', callback?.at ?? null)
+    .query('UPDATE dbo.DccDocuments SET CallbackReason = @reason, CallbackBy = @by, CallbackAt = @at WHERE Id = @id');
 }
 
 async function setMode(pool, id, mode) {
@@ -331,6 +391,7 @@ const WORKFLOW_FIELDS = {
   status: ['Status', (v) => v], flow: ['Flow', (v) => v], step: ['Step', (v) => v], re: ['ReId', (v) => v || null],
   reviewers: ['ReviewerIds', (v) => v.join(',')], reviewedBy: ['ReviewedIds', (v) => v.join(',')],
   round: ['Round', (v) => v], updated: ['Updated', (v) => v],
+  dueDays: ['DueDays', (v) => v],
 };
 async function updateWorkflow(pool, id, fields) {
   const request = pool.request().input('id', id);
@@ -363,7 +424,7 @@ async function countForProject(pool, projectId) {
 // comma-list record of what was sent.
 const CHILD_TABLES = [
   'DccDocumentFiles', 'DccDocumentThread', 'DccDocumentHistory', 'DccDocumentMarkups',
-  'DccMemberReviews', 'DccNotifications', 'DccEmailLog',
+  'DccMemberReviews', 'DccNotifications', 'DccEmailLog', 'DccClientResponses', 'DccDocumentShares',
 ];
 
 async function remove(pool, id) {
@@ -386,5 +447,5 @@ async function remove(pool, id) {
 
 module.exports = {
   mapDocumentRow, listFull, getByIdFull, insert, insertFile, listFiles, getFile, isVisible, updateReview, resubmit, touchUpdated, countForProject, setMode,
-  updateWorkflow, remove,
+  updateWorkflow, remove, setCallback,
 };

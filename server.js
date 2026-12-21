@@ -30,7 +30,8 @@ app.use(
 // gzip responses — the full document + history lists are ~11 MB of JSON since
 // the PowerDocs migration and compress ~10x; also shrinks the Angular bundles.
 app.use(compression());
-app.use(express.json());
+// Markups can carry signature images (PNG data URLs), so allow more than the 100 KB default.
+app.use(express.json({ limit: '5mb' }));
 
 // API docs are public (no requireAuth) so the spec can be browsed before logging in.
 const openapiDocument = yaml.load(fs.readFileSync(path.join(__dirname, 'openapi.yaml'), 'utf8'));

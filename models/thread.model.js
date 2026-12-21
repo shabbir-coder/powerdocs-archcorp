@@ -3,6 +3,8 @@ const { bindInClause } = require('../utils/sql');
 function mapRow(r) {
   return {
     id: r.Id,
+    // Position in the document's thread; a reply's `parent` is its parent's seq.
+    seq: r.SeqIndex,
     by: r.ByPerson,
     role: r.Role,
     type: r.Type,

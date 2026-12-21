@@ -709,3 +709,49 @@ IF NOT EXISTS (SELECT 1 FROM dbo.DccStatuses WHERE Id = 'With RE')
 @@SPLIT@@
 IF NOT EXISTS (SELECT 1 FROM dbo.DccStatuses WHERE Id = 'Re-submitted')
   INSERT INTO dbo.DccStatuses (Id, Name, CssClass, ReviewCode, IsCompletedFlow, SortOrder) VALUES ('Re-submitted', 'Re-submitted', 's-submitted', 'NA', 0, 0);
+@@SPLIT@@
+-- Callback: a contractor asks to withdraw a wrongly submitted document; DC or a
+-- reviewer approves (the document is deleted) or rejects (these are cleared).
+IF COL_LENGTH('dbo.DccDocuments', 'CallbackAt') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccDocuments ADD CallbackReason NVARCHAR(500) NULL, CallbackBy VARCHAR(20) NULL, CallbackAt DATETIME2 NULL;
+END
+@@SPLIT@@
+-- Client share links: one unguessable token per document opens a public page
+-- (no sign-in) with the latest file and an approve / reject form.
+IF OBJECT_ID('dbo.DccDocumentShares') IS NULL
+BEGIN
+  CREATE TABLE dbo.DccDocumentShares (
+    Token      VARCHAR(64)  NOT NULL PRIMARY KEY,
+    DocumentId VARCHAR(20)  NOT NULL REFERENCES dbo.DccDocuments(Id),
+    CreatedBy  VARCHAR(20)  NOT NULL,
+    CreatedAt  DATETIME2    NOT NULL,
+    RevokedAt  DATETIME2    NULL
+  );
+  CREATE INDEX IX_DccDocumentShares_Doc ON dbo.DccDocumentShares (DocumentId);
+END
+@@SPLIT@@
+-- What the client answered on a share link (latest = the document's clientReview).
+IF OBJECT_ID('dbo.DccClientResponses') IS NULL
+BEGIN
+  CREATE TABLE dbo.DccClientResponses (
+    Id         INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    DocumentId VARCHAR(20)    NOT NULL REFERENCES dbo.DccDocuments(Id),
+    Token      VARCHAR(64)    NOT NULL,
+    Round      INT            NOT NULL,
+    Decision   VARCHAR(20)    NOT NULL CHECK (Decision IN ('approved', 'rejected')),
+    Note       NVARCHAR(1000) NULL,
+    ClientName NVARCHAR(100)  NOT NULL,
+    At         DATETIME2      NOT NULL
+  );
+  CREATE INDEX IX_DccClientResponses_Doc ON dbo.DccClientResponses (DocumentId, At);
+END
+@@SPLIT@@
+-- Send files (2026-12): a file a DC received through Aconex / Unifier, sent to
+-- engineers inside DCC without the review workflow. Kind = 'transfer' marks it
+-- (NULL for ordinary submittals); Source says where it came from. The external
+-- reference (Aconex / Unifier number) is kept in DocNo, so search finds it.
+IF COL_LENGTH('dbo.DccDocuments', 'Kind') IS NULL
+BEGIN
+  ALTER TABLE dbo.DccDocuments ADD Kind VARCHAR(20) NULL, Source NVARCHAR(30) NULL;
+END

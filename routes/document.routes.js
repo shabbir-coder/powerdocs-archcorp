@@ -5,7 +5,7 @@ const {
   setMode, addMemberReview, listMarkups, saveMarkups, notifyTeam, followUp, sendEmailLog, proxyFile,
   createUploadSession, uploadStatus, removeDocument, replaceFile, zipEntries, listFiles,
 } = require('../controllers/document.controller');
-const { requireRole } = require('../middleware/auth');
+const { getShare, createShare, revokeShare } = require('../controllers/share.controller');
 
 const router = express.Router();
 
@@ -19,7 +19,8 @@ router.get('/documents/:id/files', listFiles);
 router.get('/documents/:id/file', proxyFile);
 router.get('/documents/:id/file/entries', zipEntries);
 router.post('/documents/:id/file', upload.single('file'), replaceFile);
-router.delete('/documents/:id', requireRole('Admin'), removeDocument);
+// Admin, or a DC / reviewer on the document or its project (checked in the handler).
+router.delete('/documents/:id', removeDocument);
 router.post('/documents/:id/comments', addComment);
 router.post('/documents/:id/replies', addReply);
 router.post('/documents/:id/thread/:seqIndex/toggle', toggleThread);
@@ -32,5 +33,9 @@ router.put('/documents/:id/markups', saveMarkups);
 router.post('/documents/:id/notify', notifyTeam);
 router.post('/documents/:id/follow-up', followUp);
 router.post('/documents/:id/email-log', sendEmailLog);
+// Client share link (staff who can see the document).
+router.get('/documents/:id/share', getShare);
+router.post('/documents/:id/share', createShare);
+router.delete('/documents/:id/share', revokeShare);
 
 module.exports = router;

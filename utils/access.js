@@ -29,7 +29,7 @@ function projectScope(filters, user, idCol) {
     const firmDocs = user.firm
       ? `d.FirmId = ${filters.param(user.firm)} OR d.SubmittedBy = ${me}`
       : `d.SubmittedBy = ${me}`;
-    return `(${assigned} OR ${idCol} IN (SELECT d.ProjectId FROM dbo.DccDocuments d WHERE ${firmDocs}))`;
+    return `(${assigned} OR ${idCol} IN (SELECT d.ProjectId FROM dbo.DccDocuments d WHERE d.Kind IS NULL AND (${firmDocs})))`;
   }
   // Staff: also any project where they submitted or are tagged on a document
   // (the same documents documentScope lets them see).
@@ -45,7 +45,9 @@ function documentScope(filters, user) {
   if (isAdmin(user)) return null;
   const me = filters.param(user.id);
   if (user.role === 'Contractor') {
-    return user.firm ? `(FirmId = ${filters.param(user.firm)} OR SubmittedBy = ${me})` : `SubmittedBy = ${me}`;
+    // Sent files (Kind 'transfer') are internal: never shown to a contractor.
+    const own = user.firm ? `(FirmId = ${filters.param(user.firm)} OR SubmittedBy = ${me})` : `SubmittedBy = ${me}`;
+    return `(Kind IS NULL AND ${own})`;
   }
   return `(ProjectId IN (SELECT a.ProjectId FROM dbo.DccProjectAssignments a WHERE a.PersonId = ${me})
     OR ReId = ${me} OR SubmittedBy = ${me}

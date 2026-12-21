@@ -18,6 +18,10 @@ const PUSH_TITLES = {
   sent: 'Document issued to you',
   accepted: 'Accepted by contractor',
   status: 'Status update',
+  // Contractor callback (withdraw a wrongly submitted document)
+  callback: 'Callback request',
+  client: 'Client response', // a client answered on a document share link
+  transfer: 'File sent to you', // Send files (services/transfer.service.js)
 };
 
 function plainText(text) {

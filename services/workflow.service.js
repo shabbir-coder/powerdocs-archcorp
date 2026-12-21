@@ -29,8 +29,9 @@ const { uploadBuffer } = require('../config/firebase');
 const { sendMail } = require('../config/mailer');
 const { getPerson } = require('../utils/person');
 const assignmentModel = require('../models/assignment.model');
-const { RE_ROLES, actorRole } = require('../utils/access');
+const { RE_ROLES, STAFF_ROLES, actorRole } = require('../utils/access');
 const { genId } = require('../utils/id');
+const transferService = require('./transfer.service');
 
 const STEPS = ['assign', 'engineers', 'dc', 're', 'revise', 'approved', 'sent', 'accepted'];
 const APPROVALS = ['Approved', 'Approved with Comments'];
@@ -139,12 +140,14 @@ async function addHistory(pool, doc, user, action, comment, round = doc.round) {
   });
 }
 
-async function addThreadComment(pool, doc, user, txt) {
+// `status` 'decision' marks the RE's decision narration — the one internal
+// comment the contractor sees once the review is released to them.
+async function addThreadComment(pool, doc, user, txt, status = null) {
   const text = (txt || '').trim();
   if (!text) return;
   await threadModel.insert(pool, {
     id: genId('sn'), documentId: doc.id, seqIndex: await threadModel.getNextSeqIndex(pool, doc.id),
-    by: user.id, role: roleLabel(user), type: 'comment', loc: null, status: null, txt: text, parent: null, at: new Date().toISOString(),
+    by: user.id, role: roleLabel(user), type: 'comment', loc: null, status, txt: text, parent: null, at: new Date().toISOString(),
   });
 }
 
@@ -262,7 +265,10 @@ async function forward(pool, user, doc, body) {
   const early = doc.step === 'engineers' ? ' (before all engineers finished)' : '';
   const h = await addHistory(pool, doc, user, 'Forwarded to RE', `Sent to ${re.name} for approval${early}`);
   await notify(pool, { to: [re.id], from: user.id, doc, kind: 'approval', text: `${user.name} sent ${docLabel(doc)} — ${doc.title} for your approval` });
-  await notify(pool, { to: [doc.submittedBy], from: user.id, doc, kind: 'status', text: `${docLabel(doc)} is now with the RE for approval` });
+  // Internal progress: told to a staff submitter only — a contractor sees nothing until the review is released.
+  if (await employeeModel.findActiveById(pool, doc.submittedBy)) {
+    await notify(pool, { to: [doc.submittedBy], from: user.id, doc, kind: 'status', text: `${docLabel(doc)} is now with the RE for approval` });
+  }
   return [h];
 }
 
@@ -309,7 +315,7 @@ async function decide(pool, user, doc, body) {
     signedNote = copy.stamped ? ' — signed copy stamped' : ' — approval sheet signed';
   }
 
-  await addThreadComment(pool, doc, user, narration);
+  await addThreadComment(pool, doc, user, narration, 'decision');
   await documentModel.updateWorkflow(pool, doc.id, {
     status, flow: statusRow?.isCompletedFlow ? 'Completed' : 'In-Process', step: approved ? 'approved' : 'revise', updated: now,
   });
@@ -427,18 +433,103 @@ async function addMember(pool, user, doc, body) {
   return [h];
 }
 
+// ---- callback: the contractor withdraws a wrongly submitted document ----
+
+/** Admin; or a DC / reviewer who can see the document (its project team, or tagged on it). */
+async function canDeleteDocument(pool, user, doc) {
+  if (user.role === 'Admin') return true;
+  return STAFF_ROLES.includes(user.role) && documentModel.isVisible(pool, doc.id, user);
+}
+
+/** Until it has been issued back to them (sent / accepted, or a completed older document). */
+function callbackOpen(doc) {
+  return doc.step ? !['sent', 'accepted'].includes(doc.step) : doc.flow !== 'Completed';
+}
+
+/** Contractor asks to withdraw the document (wrong file / wrong document submitted). */
+async function requestCallback(pool, user, doc, body) {
+  if (user.role !== 'Contractor') throw httpError(403, 'Only the contractor can request a callback — staff can delete the document');
+  if (doc.submittedBy !== user.id && !(user.firm && user.firm === doc.firm)) throw httpError(403, 'This document belongs to another contractor');
+  if (doc.callback) throw httpError(409, 'A callback is already requested for this document');
+  if (!callbackOpen(doc)) throw httpError(409, 'This document has already been issued back to you — it can no longer be called back');
+  const reason = String(body.reason || '').trim().slice(0, 500);
+  if (!reason) throw httpError(400, 'reason (why the document should be withdrawn) is required');
+  const now = new Date().toISOString();
+  await documentModel.setCallback(pool, doc.id, { by: user.id, at: now, reason });
+  const h = await addHistory(pool, doc, user, 'Callback requested', reason);
+  await notify(pool, {
+    to: [...(await dcFor(pool, doc.project)), ...doc.reviewers, doc.re].filter(Boolean), from: user.id, doc, kind: 'callback',
+    text: `${user.name} asked to call back ${docLabel(doc)} — ${doc.title}: ${reason.slice(0, 120)}`,
+  });
+  return [h];
+}
+
+async function requireCallbackDecider(pool, user, doc) {
+  if (!doc.callback) throw httpError(409, 'No callback is requested for this document');
+  if (!(await canDeleteDocument(pool, user, doc))) throw httpError(403, 'Only the DC or a reviewer on this document can decide a callback');
+}
+
+/** DC / reviewer keeps the document: the request is cleared and the contractor told why. */
+async function rejectCallback(pool, user, doc, body) {
+  await requireCallbackDecider(pool, user, doc);
+  const comment = String(body.comment || '').trim().slice(0, 500);
+  await documentModel.setCallback(pool, doc.id, null);
+  const h = await addHistory(pool, doc, user, 'Callback rejected', comment || `Callback request kept by ${user.name}`);
+  await notify(pool, {
+    to: [...new Set([doc.callback.by, ...(await contractorsFor(pool, doc))])], from: user.id, doc, kind: 'callback',
+    text: `Callback of ${docLabel(doc)} was not approved — the document stays in review${comment ? `: ${comment.slice(0, 120)}` : ''}`,
+  });
+  return [h];
+}
+
+/** DC / reviewer approves: the document is deleted. Notifications carry no docId (it no longer exists). */
+async function approveCallback(pool, user, doc) {
+  await requireCallbackDecider(pool, user, doc);
+  const label = docLabel(doc);
+  const at = new Date().toISOString();
+  const tell = async (to, text) => {
+    const recipients = [...new Set(to.filter((id) => id && id !== user.id))];
+    if (!recipients.length) return;
+    try {
+      await notificationService.create(pool, { id: genId('n'), to: recipients, from: user.id, docId: null, project: doc.project, text, kind: 'callback', at });
+    } catch (err) {
+      console.error('Callback notification failed:', err.message);
+    }
+  };
+  await documentModel.remove(pool, doc.id);
+  await tell([doc.callback.by, ...(await contractorsFor(pool, doc))], `Callback approved — ${label} (${doc.title}) has been withdrawn`);
+  await tell([...(await dcFor(pool, doc.project)), ...doc.reviewers, doc.re],
+    `${label} — ${doc.title} was withdrawn at the contractor's request (approved by ${user.name})`);
+  return { historyEntries: [], deleted: true };
+}
+
 const ACTIONS = {
   assign, reviewed: markReviewed, forward, 'send-back': sendBack, decide, 'send-to-contractor': sendToContractor, accept,
   'add-member': addMember,
 };
+// Actions that also work on documents from before the workflow (Step NULL).
+const ANY_DOCUMENT_ACTIONS = {
+  'add-member': addMember, 'request-callback': requestCallback, 'approve-callback': approveCallback, 'reject-callback': rejectCallback,
+};
 
-/** Runs one workflow action; returns { historyEntries, ...extra }. */
-async function act(pool, user, doc, action, body = {}) {
-  // add-member is the one action that also works on pre-workflow documents.
-  if (action === 'add-member') return { historyEntries: await addMember(pool, user, doc, body) };
+/** Runs one workflow action; returns { historyEntries, ...extra }.
+ *  `ctx.appUrl` is the web app's address, for links in emails. */
+async function act(pool, user, doc, action, body = {}, ctx = {}) {
+  // A sent file (Send files) has its own small set of actions.
+  if (transferService.isTransfer(doc)) {
+    const result = await transferService.act(pool, user, doc, action, body, ctx);
+    return Array.isArray(result) ? { historyEntries: result } : result;
+  }
+  if (action === 'transfer-opened' || action === 'transfer-reviewed') {
+    throw httpError(409, 'This document is not a sent file');
+  }
+  if (ANY_DOCUMENT_ACTIONS[action]) {
+    const result = await ANY_DOCUMENT_ACTIONS[action](pool, user, doc, body);
+    return Array.isArray(result) ? { historyEntries: result } : result;
+  }
   if (!doc.step) throw httpError(409, 'This document predates the site review workflow — use POST /documents/{id}/review');
   const fn = ACTIONS[action];
-  if (!fn) throw httpError(400, `action must be one of: ${Object.keys(ACTIONS).join(', ')}`);
+  if (!fn) throw httpError(400, `action must be one of: ${[...new Set([...Object.keys(ACTIONS), ...Object.keys(ANY_DOCUMENT_ACTIONS)])].join(', ')}`);
   const result = await fn(pool, user, doc, body);
   return Array.isArray(result) ? { historyEntries: result } : result;
 }
@@ -476,5 +567,5 @@ async function notifyResubmitted(pool, user, doc, round) {
 }
 
 module.exports = {
-  STEPS, STEP_LABELS, DECISIONS, act, onSubmitted, onResubmitted, notify, dcFor, contractorsFor, httpError,
+  STEPS, STEP_LABELS, DECISIONS, act, onSubmitted, onResubmitted, notify, emailPeople, dcFor, contractorsFor, httpError, canDeleteDocument,
 };
