@@ -1,1 +1,0 @@
-import{Y as r}from"./chunk-FCCAXHMG.js";import{Y as o}from"./chunk-ABNTC3BF.js";import"./chunk-LPZOLBLF.js";var e=()=>o(r).loadMarkups();var n=[{path:"",loadComponent:()=>import("./chunk-6QRZDEGW.js").then(t=>t.MarkupPageComponent),resolve:{markups:e},data:{title:"Markup Studio",navId:"markup"}}];export{n as MARKUP_ROUTES};

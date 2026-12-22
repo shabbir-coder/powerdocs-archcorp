@@ -13,8 +13,6 @@
 // The client's answer is recorded on the document's timeline ('Client approved'
 // / 'Client rejected'), shown as `clientReview`, and pushed to the internal
 // team. It does not move the review workflow: the team decides what follows.
-const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
 const { getPool } = require('../config/db');
 const documentModel = require('../models/document.model');
 const historyModel = require('../models/history.model');
@@ -24,6 +22,7 @@ const workflowService = require('../services/workflow.service');
 const { getPerson } = require('../utils/person');
 const { STAFF_ROLES, actorRole } = require('../utils/access');
 const { genId } = require('../utils/id');
+const { sendFile, sendFileError } = require('../utils/fileProxy');
 
 const DECISIONS = ['approved', 'rejected'];
 
@@ -145,19 +144,14 @@ async function shareFile(req, res, next) {
     if (!found) return;
     const file = found.doc.inFile;
     if (!file?.url) return res.status(404).json({ error: 'No file on this document yet' });
-    const upstream = await fetch(file.url);
-    if (!upstream.ok || !upstream.body) return res.status(502).json({ error: 'Could not fetch the file' });
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
-    const len = upstream.headers.get('content-length');
-    if (len) res.setHeader('Content-Length', len);
     const name = file.name || 'document';
     const disposition = req.query.download ? 'attachment' : 'inline';
-    res.setHeader('Content-Disposition', `${disposition}; filename="${name.replace(/[^\x20-\x7e]|"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}`);
-    res.set('Cache-Control', 'no-store');
-    await pipeline(Readable.fromWeb(upstream.body), res);
+    await sendFile(req, res, file.url, {
+      cacheControl: 'no-store',
+      headers: { 'Content-Disposition': `${disposition}; filename="${name.replace(/[^\x20-\x7e]|"/g, '_')}"; filename*=UTF-8''${encodeURIComponent(name)}` },
+    });
   } catch (err) {
-    if (res.headersSent) return res.destroy();
-    next(err);
+    sendFileError(err, res, next);
   }
 }
 

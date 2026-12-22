@@ -1,1 +1,0 @@
-import{Y as o}from"./chunk-CH7WIXOB.js";import{Y as t}from"./chunk-UJW3EMTF.js";import"./chunk-LPZOLBLF.js";var a=()=>t(o).loadTransmittals();var n=[{path:"",loadComponent:()=>import("./chunk-J2EIG6QB.js").then(r=>r.TransmittalsPageComponent),resolve:{transmittals:a},data:{title:"Mail & Transmittals",navId:"transmittals"}}];export{n as TRANSMITTALS_ROUTES};

@@ -1,1 +1,0 @@
-import{w as e}from"./chunk-V7XG3IIX.js";import"./chunk-CNSGL4HV.js";import{Y as o}from"./chunk-V6WOP66T.js";import"./chunk-LPZOLBLF.js";var r=()=>o(e).ensureDocumentsLoaded();var p=[{path:"",loadComponent:()=>import("./chunk-M3YBIYGL.js").then(t=>t.WorkflowsPageComponent),resolve:{docs:r},data:{title:"Workflows",navId:"workflows"}}];export{p as WORKFLOWS_ROUTES};

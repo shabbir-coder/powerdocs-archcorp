@@ -872,11 +872,29 @@ paths:
         Without `fileId`, the current file of `which`. With `entry`, the file must be a `.zip` and
         only that file inside it is sent (as an attachment) — paths come from
         `GET /documents/{id}/file/entries`. Same access rule as the document list.
+
+        Byte ranges are supported (`Range: bytes=…` → 206 with `Content-Range`), so a PDF viewer can
+        show the first page before the whole file arrives. Responses carry an `ETag`; send it back as
+        `If-None-Match` to get a 304 when the file hasn't changed. A file host that doesn't answer
+        within 8 s is reported as offline (504, `code: FILE_SERVER_OFFLINE`) and further files on it
+        fail at once for 2 minutes — most migrated PowerDocs files are on such a host.
       parameters:
         - $ref: '#/components/parameters/DocumentId'
         - name: which
           in: query
           schema: { type: string, enum: [in, out], default: in }
+        - name: v
+          in: query
+          description: Optional cache key that changes with the file (the web app passes a hash of its URL); lets repeated range requests skip the database lookup for a minute.
+          schema: { type: string }
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, example: 'bytes=0-524287' }
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: { type: string }
         - name: fileId
           in: query
           description: A specific file (current or earlier) from GET /documents/{id}/files
@@ -891,12 +909,15 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        '206': { description: The requested byte range (Content-Range says which) }
+        '304': { description: Unchanged since the ETag sent in If-None-Match }
         '400': { description: "`entry` given but the file is not a zip" }
         '403': { description: The user cannot see this document }
         '404': { description: Document, file or zip entry not found }
         '415': { description: The zip entry is password-protected or uses an unsupported compression method — download the whole zip }
         '422': { description: The file is not a readable zip archive }
-        '502': { description: Could not fetch source file from storage }
+        '502': { description: "Could not fetch source file from storage (code: FILE_FETCH_FAILED)" }
+        '504': { description: "The file's storage host is offline (code: FILE_SERVER_OFFLINE)" }
   /documents/{id}/file/entries:
     get:
       tags: [Documents]
@@ -1498,7 +1519,11 @@ paths:
   /history:
     get:
       tags: [Documents]
-      summary: List all document history entries
+      summary: List document history entries
+      description: |
+        Admin: every entry. DC / Reviewer: only entries of documents they can see (same rule as
+        `GET /documents`). Contractor: only their own actions. Ask for what you show — e.g. one
+        document's timeline (`doc=<id>`) or the newest entries (`sort=at&order=desc&limit=20`).
       parameters:
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/Limit'

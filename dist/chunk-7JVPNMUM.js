@@ -1,1 +1,0 @@
-import{Y as e}from"./chunk-3N4AK3GA.js";import{Y as o}from"./chunk-UJW3EMTF.js";import"./chunk-LPZOLBLF.js";var t=()=>o(e).loadSnags();var i=[{path:"",loadComponent:()=>import("./chunk-VV244VEZ.js").then(n=>n.SnagsBoardComponent),resolve:{snags:t},data:{title:"Site Snagging",navId:"snags"}}];export{i as SNAGS_ROUTES};

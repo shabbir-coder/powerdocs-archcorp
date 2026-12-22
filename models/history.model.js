@@ -1,4 +1,5 @@
 const { Filters, parsePaging, parseSort, runList } = require('../utils/listQuery');
+const { documentScope } = require('../utils/access');
 
 function mapRow(r) {
   return {
@@ -16,13 +17,17 @@ function mapRow(r) {
 
 const SORTS = { at: 'At', action: 'Action', actor: 'Actor', round: 'Round' };
 
-async function list(pool, query) {
+// `viewer` (the signed-in user) limits the timeline to the documents they may
+// see — the same rule as the register (utils/access documentScope).
+async function list(pool, query, viewer) {
   const request = pool.request();
   const filters = new Filters(request, query)
     .search(['Comment', 'Action'])
     .in('doc', 'DocumentId').in('project', 'ProjectId').in('action', 'Action').in('actor', 'Actor')
     .in('role', 'Role').intIn('round', 'Round')
     .dateRange('dateFrom', 'dateTo', 'At');
+  const scope = viewer ? documentScope(filters, viewer) : null;
+  if (scope) filters.raw(`DocumentId IN (SELECT Id FROM dbo.DccDocuments WHERE ${scope})`);
   const { rows, pagination } = await runList(request, {
     select: 'Id, DocumentId, ProjectId, At, Action, Actor, Role, Round, Comment', from: 'dbo.DccDocumentHistory', filters,
     orderBy: parseSort(query, SORTS, { key: 'at', order: 'asc' }, 'Id'), paging: parsePaging(query),

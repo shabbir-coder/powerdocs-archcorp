@@ -1,6 +1,4 @@
 const path = require('path');
-const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const { getPool } = require('../config/db');
 const documentModel = require('../models/document.model');
@@ -31,6 +29,7 @@ const { Filters } = require('../utils/listQuery');
 const { sendMail } = require('../config/mailer');
 const { FORM_CODE, ADISC, stageOf, stageCodeFor, buildDocNo } = require('../utils/docNumbering');
 const { listZip, sendZipEntry, isZipName, ZipError } = require('../utils/zip');
+const { sendFile, sendFileError } = require('../utils/fileProxy');
 
 function normalizeRole(role) {
   return actorRole(role);
@@ -405,7 +404,7 @@ async function review(req, res, next) {
 
     const now = new Date().toISOString();
     const statusRow = await lookupModel.getStatusByName(pool, status);
-    const flow = statusRow?.isCompletedFlow ? 'Completed' : 'In-Process';
+    const flow = lookupModel.flowForStatus(status, statusRow);
     await documentModel.updateReview(pool, id, { status, flow, updated: now });
 
     const stored = await storePlaceholder(id, 'out', doc.round, `${doc.ref} — Reviewed`);
@@ -668,8 +667,9 @@ async function listHistory(req, res, next) {
   try {
     const pool = await getPool();
     // The timeline is internal: a contractor gets only their own actions.
+    // Everyone but Admin gets only the documents they can see.
     const query = isContractor(req.user) ? { ...req.query, actor: req.user.id } : req.query;
-    const { items, pagination } = await historyModel.list(pool, query);
+    const { items, pagination } = await historyModel.list(pool, query, req.user);
     res.json(withPagination({ history: items }, pagination));
   } catch (err) {
     next(err);
@@ -790,7 +790,27 @@ async function followUp(req, res, next) {
 // document, current or earlier — see GET /documents/:id/files), else the
 // current file of `which` ('in' default, 'out' the reviewed copy).
 // Answers 404/403 itself and returns null when there is nothing to serve.
+// Range requests from the PDF viewer ask for the same file many times in a
+// row: its lookup (document + access check) is kept briefly per user. The
+// viewer adds `v` (from the file's URL), so a replaced file is a new key.
+const FILE_LOOKUP_TTL_MS = 60 * 1000;
+const fileLookups = new Map();
+
 async function requestedFile(pool, req, res) {
+  const key = req.query.v && !req.query.entry
+    ? [req.user.id, req.user.role, req.params.id, req.query.which || '', req.query.fileId || '', req.query.v].join('|')
+    : null;
+  const hit = key && fileLookups.get(key);
+  if (hit && hit.until > Date.now()) return hit.file;
+  const file = await lookupRequestedFile(pool, req, res);
+  if (key && file) {
+    if (fileLookups.size > 2000) fileLookups.clear();
+    fileLookups.set(key, { file, until: Date.now() + FILE_LOOKUP_TTL_MS });
+  }
+  return file;
+}
+
+async function lookupRequestedFile(pool, req, res) {
   const { id } = req.params;
   const doc = await documentModel.getByIdFull(pool, id);
   if (!doc) return void res.status(404).json({ error: 'Document not found' });
@@ -832,19 +852,12 @@ async function proxyFile(req, res, next) {
       return await sendZipEntry(file.url, String(req.query.entry), res);
     }
 
-    const upstream = await fetch(file.url);
-    if (!upstream.ok || !upstream.body) return res.status(502).json({ error: 'Could not fetch source file' });
-    res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/pdf');
-    const len = upstream.headers.get('content-length');
-    if (len) res.setHeader('Content-Length', len);
-    // Streamed through, never buffered — files can now be up to 1 GB.
-    await pipeline(Readable.fromWeb(upstream.body), res);
+    // Streamed through, never buffered — files can be up to 1 GB. Byte ranges
+    // pass through for the PDF viewer; see utils/fileProxy.
+    await sendFile(req, res, file.url, { defaultType: 'application/pdf' });
   } catch (err) {
     if (err instanceof ZipError) return sendZipError(err, res, next);
-    // Mid-stream failure (often just the viewer closing the tab): the headers
-    // are gone, so the JSON error handler can't answer — just end the socket.
-    if (res.headersSent) return res.destroy();
-    next(err);
+    sendFileError(err, res, next);
   }
 }
 

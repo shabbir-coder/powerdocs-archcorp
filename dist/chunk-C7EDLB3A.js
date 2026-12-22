@@ -1,1 +1,0 @@
-import"./chunk-LPZOLBLF.js";var o=[{path:"",loadComponent:()=>import("./chunk-5FSXSECB.js").then(t=>t.ProjectMasterComponent),data:{title:"Project Master",navId:"projectmaster"}}];export{o as PROJECT_MASTER_ROUTES};

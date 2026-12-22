@@ -1,5 +1,5 @@
 const { sql } = require('../config/db');
-const { bindInClause } = require('../utils/sql');
+const { docIdFilter, BULK_IDS } = require('../utils/sql');
 const { Filters, parsePaging, parseSort, runList } = require('../utils/listQuery');
 const { documentScope } = require('../utils/access');
 const {
@@ -16,11 +16,14 @@ function mapFile(r) {
 // Version = the new round) — the full revision ladder is just that history,
 // read back and labeled against the document's current round/flow. No
 // separate revisions table needed, and nothing here is client-only anymore.
-function mapRevisions(history, round, flow) {
+// A returned round ("Revise and re-submit" / "Rejected") is Completed too — but not approved.
+const RETURNED = ['Revise and re-submit', 'Rejected'];
+function mapRevisions(history, round, flow, status) {
+  const current = RETURNED.includes(status) ? 'Current — returned for revision' : flow === 'Completed' ? 'Current — approved' : 'Current — in review';
   return (history || []).map((h) => ({
     rev: h.version,
     date: h.at,
-    status: h.version < round ? 'Superseded' : flow === 'Completed' ? 'Current — approved' : 'Current — in review',
+    status: h.version < round ? 'Superseded' : current,
     file: h.name,
     current: h.version === round,
   }));
@@ -114,7 +117,7 @@ function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir, c
     stage: r.Stage || undefined,
     reasonForIssue: r.ReasonForIssue || undefined,
     createdByOrg: r.CreatedByOrg || undefined,
-    revisions: mapRevisions((fileHistory && fileHistory[r.Id]) || [], r.Round, r.Flow),
+    revisions: mapRevisions((fileHistory && fileHistory[r.Id]) || [], r.Round, r.Flow, r.Status),
     // Site review workflow — absent on documents that predate it (single-decision review).
     step: r.Step || undefined,
     re: r.ReId || undefined,
@@ -141,19 +144,20 @@ function mapDocumentRow(r, files, thread, memberReviews, fileHistory, teamDir, c
 async function getLatestFiles(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
-  const inClause = bindInClause(request, 'doc', docIds);
+  const ids = docIdFilter(request, 'f.DocumentId', docIds);
   const { recordset } = await request.query(
     `SELECT DocumentId, Kind, OriginalName, StoredName, Version, SizeLabel, UploadedAt, rn, rnFirst FROM (
        SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn,
               ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Kind ORDER BY f.UploadedAt ASC, f.Id ASC) AS rnFirst
        FROM dbo.DccDocumentFiles f
        JOIN dbo.DccDocuments d ON d.Id = f.DocumentId AND f.Version = d.Round
-       WHERE f.DocumentId IN (${inClause})
+       WHERE ${ids.sql}
      ) x WHERE rn = 1 OR (rnFirst = 1 AND Kind = 'in')`
   );
   // in / out: the round's current files. firstIn: the round's first 'in' file — what was submitted.
   const byDoc = {};
   for (const r of recordset) {
+    if (ids.keep && !ids.keep.has(r.DocumentId)) continue;
     byDoc[r.DocumentId] = byDoc[r.DocumentId] || {};
     // ROW_NUMBER() is a BIGINT, which the driver returns as a string.
     if (Number(r.rn) === 1) byDoc[r.DocumentId][r.Kind] = r;
@@ -165,19 +169,20 @@ async function getLatestFiles(pool, docIds) {
 async function getInFileHistory(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
-  const inClause = bindInClause(request, 'doc', docIds);
+  const ids = docIdFilter(request, 'f.DocumentId', docIds);
   // One row per revision: a file re-uploaded via POST /documents/:id/file adds a
   // newer row for the same round, and the newest is that round's file.
   const { recordset } = await request.query(
     `SELECT DocumentId, Version, OriginalName, UploadedAt FROM (
        SELECT f.*, ROW_NUMBER() OVER (PARTITION BY f.DocumentId, f.Version ORDER BY f.UploadedAt DESC, f.Id DESC) AS rn
        FROM dbo.DccDocumentFiles f
-       WHERE f.Kind = 'in' AND f.DocumentId IN (${inClause})
+       WHERE f.Kind = 'in' AND ${ids.sql}
      ) x WHERE rn = 1
      ORDER BY DocumentId, Version ASC`
   );
   const byDoc = {};
   for (const r of recordset) {
+    if (ids.keep && !ids.keep.has(r.DocumentId)) continue;
     (byDoc[r.DocumentId] = byDoc[r.DocumentId] || []).push({ version: r.Version, name: r.OriginalName, at: r.UploadedAt.toISOString() });
   }
   return byDoc;
@@ -248,6 +253,8 @@ const DOC_COLUMNS = `Id, Ref, ProjectId, Type, Title, Disciplines, FirmId, Submi
 const HYDRATE_CHUNK = 1000;
 
 async function byChunks(ids, load) {
+  // A big set is read in one pass without an id list (see utils/sql docIdFilter).
+  if (ids.length > BULK_IDS) return ids.length ? load(ids) : {};
   const merged = {};
   for (let i = 0; i < ids.length; i += HYDRATE_CHUNK) {
     Object.assign(merged, await load(ids.slice(i, i + HYDRATE_CHUNK)));
@@ -259,12 +266,12 @@ async function byChunks(ids, load) {
 async function getOpenedBy(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
-  const inClause = bindInClause(request, 'doc', docIds);
+  const ids = docIdFilter(request, 'DocumentId', docIds);
   const { recordset } = await request.query(
-    `SELECT DISTINCT DocumentId, Actor FROM dbo.DccDocumentHistory WHERE Action = 'Opened' AND DocumentId IN (${inClause})`,
+    `SELECT DISTINCT DocumentId, Actor FROM dbo.DccDocumentHistory WHERE Action = 'Opened' AND ${ids.sql}`,
   );
   const byDoc = {};
-  for (const r of recordset) (byDoc[r.DocumentId] = byDoc[r.DocumentId] || []).push(r.Actor);
+  for (const r of recordset) if (!ids.keep || ids.keep.has(r.DocumentId)) (byDoc[r.DocumentId] = byDoc[r.DocumentId] || []).push(r.Actor);
   return byDoc;
 }
 

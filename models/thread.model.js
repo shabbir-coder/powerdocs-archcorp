@@ -1,4 +1,4 @@
-const { bindInClause } = require('../utils/sql');
+const { docIdFilter } = require('../utils/sql');
 
 function mapRow(r) {
   return {
@@ -20,14 +20,15 @@ function mapRow(r) {
 async function getForDocuments(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
-  const inClause = bindInClause(request, 'doc', docIds);
+  const ids = docIdFilter(request, 'DocumentId', docIds);
   const { recordset } = await request.query(
     `SELECT Id, DocumentId, SeqIndex, ByPerson, Role, Type, LocX, LocY, Page, Status, Txt, ParentIndex, CreatedAt
-     FROM dbo.DccDocumentThread WHERE DocumentId IN (${inClause})
+     FROM dbo.DccDocumentThread WHERE ${ids.sql}
      ORDER BY DocumentId, SeqIndex ASC`
   );
   const byDoc = {};
   for (const r of recordset) {
+    if (ids.keep && !ids.keep.has(r.DocumentId)) continue;
     (byDoc[r.DocumentId] = byDoc[r.DocumentId] || []).push(mapRow(r));
   }
   return byDoc;

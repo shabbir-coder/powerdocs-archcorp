@@ -25,6 +25,8 @@ app.use(
   cors({
     origin: "*",
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    // pdf.js streams files in byte ranges and must read these on a cross-origin response (dev).
+    exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Encoding', 'ETag'],
   }),
 );
 // gzip responses — the full document + history lists are ~11 MB of JSON since
@@ -47,9 +49,18 @@ app.use('/api', apiRoutes);
 // can take over.
 const clientDist = path.join(__dirname, 'dist');
 
-app.use(express.static(clientDist));
+// The build's bundles carry a content hash in their name (main-GIHBWQIY.js), so
+// a browser may keep them for good; everything else — index.html above all,
+// which names the current bundles — is revalidated on each load (cheap 304s).
+const HASHED_ASSET = /-[A-Z0-9]{8}\.(js|mjs|css)$/;
+app.use(express.static(clientDist, {
+  setHeaders(res, filePath) {
+    res.setHeader('Cache-Control', HASHED_ASSET.test(filePath) ? 'public, max-age=31536000, immutable' : 'no-cache');
+  },
+}));
 app.use((req, res, next) => {
   if (req.method !== 'GET') return next();
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(clientDist, 'index.html'), (err) => {
     if (err) next(err);
   });

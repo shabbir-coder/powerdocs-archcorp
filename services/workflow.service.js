@@ -317,7 +317,7 @@ async function decide(pool, user, doc, body) {
 
   await addThreadComment(pool, doc, user, narration, 'decision');
   await documentModel.updateWorkflow(pool, doc.id, {
-    status, flow: statusRow?.isCompletedFlow ? 'Completed' : 'In-Process', step: approved ? 'approved' : 'revise', updated: now,
+    status, flow: lookupModel.flowForStatus(status, statusRow), step: approved ? 'approved' : 'revise', updated: now,
   });
   const h = await addHistory(pool, doc, user, status, `RE decision${signedNote}${narration ? ': ' + narration.slice(0, 160) : ''}`);
 

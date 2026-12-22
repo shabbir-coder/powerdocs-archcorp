@@ -2,7 +2,7 @@
 // page (no sign-in) with the document's latest file and an approve / reject
 // form. The client's answers are kept in DccClientResponses.
 const crypto = require('crypto');
-const { bindInClause } = require('../utils/sql');
+const { docIdFilter } = require('../utils/sql');
 
 function mapShare(r) {
   return r ? { token: r.Token, documentId: r.DocumentId, createdBy: r.CreatedBy, createdAt: r.CreatedAt.toISOString() } : null;
@@ -71,15 +71,15 @@ async function listResponses(pool, documentId) {
 async function latestForDocuments(pool, docIds) {
   if (!docIds.length) return {};
   const request = pool.request();
-  const inClause = bindInClause(request, 'doc', docIds);
+  const ids = docIdFilter(request, 'r.DocumentId', docIds);
   const { recordset } = await request.query(
     `SELECT * FROM (
        SELECT r.*, ROW_NUMBER() OVER (PARTITION BY r.DocumentId ORDER BY r.At DESC, r.Id DESC) AS rn
-       FROM dbo.DccClientResponses r WHERE r.DocumentId IN (${inClause})
+       FROM dbo.DccClientResponses r WHERE ${ids.sql}
      ) x WHERE rn = 1`,
   );
   const byDoc = {};
-  for (const r of recordset) byDoc[r.DocumentId] = mapResponse(r);
+  for (const r of recordset) if (!ids.keep || ids.keep.has(r.DocumentId)) byDoc[r.DocumentId] = mapResponse(r);
   return byDoc;
 }
 

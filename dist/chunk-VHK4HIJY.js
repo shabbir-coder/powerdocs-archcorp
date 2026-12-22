@@ -1,1 +1,0 @@
-import"./chunk-LPZOLBLF.js";var n=[{path:"",loadComponent:()=>import("./chunk-ELFQRX3E.js").then(o=>o.NumberingConfigComponent),data:{title:"Numbering & Config",navId:"numberingconfig"}}];export{n as NUMBERING_CONFIG_ROUTES};

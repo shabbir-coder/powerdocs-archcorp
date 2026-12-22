@@ -169,7 +169,20 @@ async function getBundle(pool) {
   return { disciplines, departments, categories, priorities, reviewCodes, docTypes, statuses };
 }
 
+// A review that sends the document back ("Revise and re-submit", "Rejected")
+// closes that round: the flow is Completed until the contractor re-submits,
+// which opens the next round as In-Process. Same for any status marked as
+// completing the flow in Setup → Statuses.
+const RETURN_STATUSES = ['Revise and re-submit', 'Rejected'];
+
+/** The document's flow after a review decision of `status` (`statusRow` from getStatusByName). */
+function flowForStatus(status, statusRow) {
+  return statusRow?.isCompletedFlow || RETURN_STATUSES.includes(status) ? 'Completed' : 'In-Process';
+}
+
 module.exports = {
+  RETURN_STATUSES,
+  flowForStatus,
   SIMPLE, getAllSimple, listSimple, insertSimple, updateSimple, removeSimple,
   getAllDocTypes, listDocTypes, getDocTypeByName, insertDocType, updateDocType, removeDocType,
   getAllStatuses, listStatuses, getStatusByName, insertStatus, updateStatus, removeStatus,
