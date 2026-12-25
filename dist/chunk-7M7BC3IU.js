@@ -1,0 +1,1 @@
+import{x as e}from"./chunk-TWQDFUJW.js";import"./chunk-7OJGYYEU.js";import{Y as t}from"./chunk-RRBZ4G6K.js";import"./chunk-LPZOLBLF.js";var a=()=>{let o=t(e);o.ensureDocumentsLoaded(),o.loadChats()};var i=[{path:"",loadComponent:()=>import("./chunk-N3NEBNVN.js").then(o=>o.ChatPageComponent),resolve:{chats:a},data:{title:"Project Chat",navId:"chat"}}];export{i as CHAT_ROUTES};
